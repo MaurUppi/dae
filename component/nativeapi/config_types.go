@@ -104,7 +104,7 @@ type ConfigProvider interface {
 	ConfigCapabilities() ConfigCapabilities
 	GetConfig(ctx context.Context) (EffectiveConfig, error)
 	// GetConfigSource returns the source and whether its content is complete
-	// (no listener secret was masked), which decides whether an ETag is sent.
+	// (no secret was masked), which decides whether an ETag is sent.
 	GetConfigSource(ctx context.Context, sourceID string) (ConfigSourceContent, bool, error)
 	ReplaceConfigSource(ctx context.Context, req ReplaceConfigSourceRequest) (OperationAccepted, error)
 	ValidateConfig(ctx context.Context, req ConfigValidationRequest) (ConfigValidationResult, error)
