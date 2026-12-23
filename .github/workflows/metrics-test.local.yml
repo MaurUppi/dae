@@ -39,17 +39,14 @@ jobs:
         env:
           CGO_ENABLED: 0
           TESTS: |
-            cmd TestConfigReplaceAcceptsOtherGlobalChangeWithEndpoint
-            cmd TestConfigReplaceAcceptsRealPasswordWithEndpoint
+            cmd TestConfigReplaceAcceptsOtherChangeWithCredentials
             cmd TestConfigReplaceRefusesEndpointChange
-            cmd TestConfigReplaceRefusesMaskPlaceholder
+            cmd TestEndpointAcceptsPasswordOfFile
             cmd TestEndpointConfigDefaults
             cmd TestEndpointConfigKeys
             cmd TestEndpointServesTLS
             cmd TestEndpointSettingsChanged
-            cmd TestGetConfigRedactsEndpointPassword
-            cmd TestMaskSourceKeepsExample
-            cmd TestMaskSourceRedactsBothSecrets
+            cmd TestGetConfigReturnsEndpointSourceComplete
             cmd TestMetricsStateFollowsActiveGeneration
             cmd TestNodeWritePathRefusesEndpointChange
             cmd TestScrapeErrorsAreLoggedAsErrors
@@ -87,11 +84,6 @@ jobs:
             control TestPostSingleflightPackedWriteIsNotAHitUnlessLeaderUsedCache
             control TestShareCheckCountersAcrossReload
             control TestUdpTaskPoolCount
-            pkg/config_parser TestMaskValuesHidesTextThatTheLexerDrops
-            pkg/config_parser TestMaskValuesHidesValue
-            pkg/config_parser TestMaskValuesHidesValueInComment
-            pkg/config_parser TestMaskValuesHidesWhatTheParserReads
-            pkg/config_parser TestMaskValuesKeepsOtherText
             pkg/metrics TestActiveDnsControllerReadsAgainWhenNil
             pkg/metrics TestCollectDatapathPartialScan
             pkg/metrics TestCollectDialerConvertsSnapshot
