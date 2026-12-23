@@ -47,3 +47,25 @@ func TestCheck_CountersCountOnlyVerdicts(t *testing.T) {
 		}
 	}
 }
+
+func TestAdvisoryProbeIsNotCounted(t *testing.T) {
+	d := newNamedTestDialer(t, "advisory-node")
+	typ := newTestNetworkType()
+
+	for _, probe := range []struct {
+		ok  bool
+		err error
+	}{{true, nil}, {false, fmt.Errorf("connection refused")}} {
+		opts := &CheckOption{
+			networkType: typ,
+			Advisory:    true,
+			CheckFunc: func(context.Context, *NetworkType) (bool, error) {
+				return probe.ok, probe.err
+			},
+		}
+		_, _ = d.check(opts, false, nil)
+		if total, failure := d.GetCollectionCounters(typ); total != 0 || failure != 0 {
+			t.Fatalf("after advisory ok=%v: total=%d failure=%d, want 0 and 0", probe.ok, total, failure)
+		}
+	}
+}

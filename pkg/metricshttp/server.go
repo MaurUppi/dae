@@ -1,13 +1,15 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
+// Package metricshttp serves the Prometheus metrics endpoint.
 package metricshttp
 
 import (
+	"crypto/tls"
+	"net"
 	"net/http"
-	"net/http/pprof"
 	"strings"
 	"time"
 
@@ -16,14 +18,12 @@ import (
 )
 
 type EndpointConfig struct {
-	ListenAddress     string
-	Username          string
-	Password          string
-	TlsCertificate    string
-	TlsKey            string
-	PrometheusEnabled bool
-	PrometheusPath    string
-	PprofEnabled      bool
+	ListenAddress  string
+	Username       string
+	Password       string
+	TlsCertificate string
+	TlsKey         string
+	PrometheusPath string
 }
 
 func NormalizePrometheusPath(path string) string {
@@ -36,38 +36,45 @@ func NormalizePrometheusPath(path string) string {
 	return path
 }
 
-func NewEndpointServer(cfg EndpointConfig, registry *prometheus.Registry) *http.Server {
-	mux := http.NewServeMux()
-	if cfg.PrometheusEnabled && registry != nil {
-		mux.Handle(NormalizePrometheusPath(cfg.PrometheusPath),
-			BasicAuthMiddleware(
-				// ContinueOnError: one collector's error must not blank the
-				// whole scrape.
-				promhttp.HandlerFor(registry, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError}),
-				cfg.Username, cfg.Password,
-			),
-		)
-	}
-	if cfg.PprofEnabled {
-		mux.Handle("/debug/pprof/", BasicAuthMiddleware(http.HandlerFunc(pprof.Index), cfg.Username, cfg.Password))
-		mux.Handle("/debug/pprof/cmdline", BasicAuthMiddleware(http.HandlerFunc(pprof.Cmdline), cfg.Username, cfg.Password))
-		mux.Handle("/debug/pprof/profile", BasicAuthMiddleware(http.HandlerFunc(pprof.Profile), cfg.Username, cfg.Password))
-		mux.Handle("/debug/pprof/symbol", BasicAuthMiddleware(http.HandlerFunc(pprof.Symbol), cfg.Username, cfg.Password))
-		mux.Handle("/debug/pprof/trace", BasicAuthMiddleware(http.HandlerFunc(pprof.Trace), cfg.Username, cfg.Password))
-	}
+func NewEndpointServer(cfg EndpointConfig, registry *prometheus.Registry, errorLog promhttp.Logger) *http.Server {
+	metrics := BasicAuthMiddleware(
+		// ContinueOnError: one collector's error must not blank the whole scrape.
+		// Each scrape scans the connection tables, so only two run at a time.
+		promhttp.HandlerFor(registry, promhttp.HandlerOpts{ErrorLog: errorLog, ErrorHandling: promhttp.ContinueOnError, MaxRequestsInFlight: 2}),
+		cfg.Username, cfg.Password,
+	)
+	// No ServeMux: it panics on a configured path with a space or a brace.
+	path := NormalizePrometheusPath(cfg.PrometheusPath)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		metrics.ServeHTTP(w, r)
+	})
 	return &http.Server{
 		Addr:              cfg.ListenAddress,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 }
 
-func StartEndpointServer(server *http.Server, cfg EndpointConfig) error {
-	if server == nil {
-		return nil
+// Listen binds before it returns, so a bind failure reaches the caller. It
+// loads the key pair first, so that a bad pair never opens the port.
+func Listen(cfg EndpointConfig) (net.Listener, error) {
+	if cfg.TlsCertificate == "" {
+		return net.Listen("tcp", cfg.ListenAddress)
 	}
-	if cfg.TlsCertificate != "" && cfg.TlsKey != "" {
-		return server.ListenAndServeTLS(cfg.TlsCertificate, cfg.TlsKey)
+	cert, err := tls.LoadX509KeyPair(cfg.TlsCertificate, cfg.TlsKey)
+	if err != nil {
+		return nil, err
 	}
-	return server.ListenAndServe()
+	l, err := net.Listen("tcp", cfg.ListenAddress)
+	if err != nil {
+		return nil, err
+	}
+	return tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}), nil
 }

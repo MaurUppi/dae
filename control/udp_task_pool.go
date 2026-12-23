@@ -472,15 +472,6 @@ func NewUdpTaskPool() *UdpTaskPool {
 	}
 }
 
-func (p *UdpTaskPool) Count() int {
-	n := 0
-	p.queues.Range(func(_, _ any) bool {
-		n++
-		return true
-	})
-	return n
-}
-
 // EmitTask makes sure accepted packets with the same UDP flow key run in order.
 // It returns false when the pool is closed or that flow's bounded queue is full;
 // the caller retains ownership and must discard the rejected task.
@@ -684,4 +675,13 @@ func reportPacketPathPanic(path, taskKind string, panicCount *atomic.Uint64, rec
 		"panic_count": count,
 		"stack":       string(debug.Stack()),
 	}).Error("recovered panic in packet path task")
+}
+
+// Count returns the number of active task queues.
+func (p *UdpTaskPool) Count() (n int) {
+	p.queues.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
 }

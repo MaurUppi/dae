@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package metrics
@@ -15,10 +15,11 @@ func NewRegistry(state *State) *prometheus.Registry {
 	reg.MustRegister(
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		collectors.NewGoCollector(),
-		NewDialerCollector(state),
+		NewRuntimeCollector(state),
 		NewDnsCollector(state),
 		NewConnCollector(state),
-		NewRuntimeCollector(state),
+		NewDialerCollector(state),
+		NewSystemCollector(state),
 	)
 	return reg
 }

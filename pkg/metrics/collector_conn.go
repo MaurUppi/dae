@@ -1,13 +1,11 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package metrics
 
 import (
-	"sort"
-
 	"github.com/daeuniverse/dae/control"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -18,43 +16,27 @@ type ConnCollector struct {
 	tcpConnectionsActive *prometheus.Desc
 	udpEndpointsActive   *prometheus.Desc
 	udpTaskQueuesActive  *prometheus.Desc
-	tcpConnectionsTotal  *prometheus.Desc
-	udpConnectionsTotal  *prometheus.Desc
+	connectionsTotal     *prometheus.Desc
+	outboundErrorsTotal  *prometheus.Desc
+}
+
+// connScrape is what one scrape reads about connections.
+type connScrape struct {
+	tcpActive, udpEndpoints, udpTaskQueues int
+	outbounds                              []control.OutboundCounterSnapshot
 }
 
 func NewConnCollector(state *State) *ConnCollector {
+	desc := func(name, help string, labels ...string) *prometheus.Desc {
+		return prometheus.NewDesc("dae_"+name, help, labels, nil)
+	}
 	return &ConnCollector{
-		state: state,
-		tcpConnectionsActive: prometheus.NewDesc(
-			"dae_tcp_connections_active",
-			"The number of currently active TCP connections being proxied",
-			nil,
-			nil,
-		),
-		udpEndpointsActive: prometheus.NewDesc(
-			"dae_udp_endpoints_active",
-			"The number of currently active UDP endpoint associations",
-			nil,
-			nil,
-		),
-		udpTaskQueuesActive: prometheus.NewDesc(
-			"dae_udp_task_queues_active",
-			"The number of currently active UDP task queues",
-			nil,
-			nil,
-		),
-		tcpConnectionsTotal: prometheus.NewDesc(
-			"dae_tcp_connections_total",
-			"Total number of successfully established proxied TCP connections",
-			[]string{"protocol", "group"},
-			nil,
-		),
-		udpConnectionsTotal: prometheus.NewDesc(
-			"dae_udp_connections_total",
-			"Total number of UDP endpoints created (first datagram accepted)",
-			[]string{"protocol", "group"},
-			nil,
-		),
+		state:                state,
+		tcpConnectionsActive: desc("tcp_connections_active", "The number of currently active TCP connections being proxied"),
+		udpEndpointsActive:   desc("udp_endpoints_active", "The number of currently active UDP endpoint associations"),
+		udpTaskQueuesActive:  desc("udp_task_queues_active", "The number of currently active UDP task queues"),
+		connectionsTotal:     desc("connections_total", "TCP and UDP flows established on the outbound since process start", "group"),
+		outboundErrorsTotal:  desc("outbound_errors_total", "Failed dial attempts on the outbound since process start", "group"),
 	}
 }
 
@@ -62,61 +44,50 @@ func (c *ConnCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.tcpConnectionsActive
 	ch <- c.udpEndpointsActive
 	ch <- c.udpTaskQueuesActive
-	ch <- c.tcpConnectionsTotal
-	ch <- c.udpConnectionsTotal
+	ch <- c.connectionsTotal
+	ch <- c.outboundErrorsTotal
 }
 
 func (c *ConnCollector) Collect(ch chan<- prometheus.Metric) {
-	if c.state == nil {
-		return
-	}
 	cp := c.state.GetControlPlane()
 	if cp == nil {
 		return
 	}
-	ch <- prometheus.MustNewConstMetric(c.tcpConnectionsActive, prometheus.GaugeValue, float64(cp.ActiveTCPConnections()))
-	ch <- prometheus.MustNewConstMetric(c.udpEndpointsActive, prometheus.GaugeValue, float64(control.DefaultUdpEndpointPool.Len()))
-	ch <- prometheus.MustNewConstMetric(c.udpTaskQueuesActive, prometheus.GaugeValue, float64(control.DefaultUdpTaskPool.Count()))
-
-	tcpSnapshot := cp.TcpConnectionTotalsSnapshot()
-	tcpKeys := make([]control.ConnMetricKey, 0, len(tcpSnapshot))
-	for key := range tcpSnapshot {
-		tcpKeys = append(tcpKeys, key)
+	for _, m := range c.convert(readConnScrape(cp)) {
+		ch <- m
 	}
-	sort.Slice(tcpKeys, func(i, j int) bool {
-		if tcpKeys[i].Protocol == tcpKeys[j].Protocol {
-			return tcpKeys[i].Group < tcpKeys[j].Group
+}
+
+func readConnScrape(cp *control.ControlPlane) connScrape {
+	return connScrape{
+		tcpActive:     cp.ActiveTCPConnections(),
+		udpEndpoints:  control.DefaultUdpEndpointPool.Len(),
+		udpTaskQueues: control.DefaultUdpTaskPool.Count(),
+		outbounds:     cp.SnapshotOutboundCounters().Outbounds,
+	}
+}
+
+func (c *ConnCollector) convert(s connScrape) []prometheus.Metric {
+	gauge := func(d *prometheus.Desc, v int) prometheus.Metric {
+		return prometheus.MustNewConstMetric(d, prometheus.GaugeValue, float64(v))
+	}
+	counter := func(d *prometheus.Desc, v uint64, group string) prometheus.Metric {
+		return prometheus.MustNewConstMetric(d, prometheus.CounterValue, float64(v), group)
+	}
+	metrics := []prometheus.Metric{
+		gauge(c.tcpConnectionsActive, s.tcpActive),
+		gauge(c.udpEndpointsActive, s.udpEndpoints),
+		gauge(c.udpTaskQueuesActive, s.udpTaskQueues),
+	}
+	for _, o := range s.outbounds {
+		if o.Kind == "builtin" && o.Name == "block" {
+			continue // The datapath drops these flows, so the count is always 0.
 		}
-		return tcpKeys[i].Protocol < tcpKeys[j].Protocol
-	})
-	for _, key := range tcpKeys {
-		ch <- prometheus.MustNewConstMetric(
-			c.tcpConnectionsTotal,
-			prometheus.CounterValue,
-			float64(tcpSnapshot[key]),
-			key.Protocol,
-			key.Group,
+		group := labelValue(o.Name)
+		metrics = append(metrics,
+			counter(c.connectionsTotal, o.TotalConnections, group),
+			counter(c.outboundErrorsTotal, o.Errors, group),
 		)
 	}
-
-	udpSnapshot := cp.UdpConnectionTotalsSnapshot()
-	udpKeys := make([]control.ConnMetricKey, 0, len(udpSnapshot))
-	for key := range udpSnapshot {
-		udpKeys = append(udpKeys, key)
-	}
-	sort.Slice(udpKeys, func(i, j int) bool {
-		if udpKeys[i].Protocol == udpKeys[j].Protocol {
-			return udpKeys[i].Group < udpKeys[j].Group
-		}
-		return udpKeys[i].Protocol < udpKeys[j].Protocol
-	})
-	for _, key := range udpKeys {
-		ch <- prometheus.MustNewConstMetric(
-			c.udpConnectionsTotal,
-			prometheus.CounterValue,
-			float64(udpSnapshot[key]),
-			key.Protocol,
-			key.Group,
-		)
-	}
+	return metrics
 }

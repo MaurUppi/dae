@@ -8,6 +8,7 @@ package common
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -61,5 +62,19 @@ func TestValidateFilePermissionForbidden(t *testing.T) {
 	}
 	if err := ValidateFilePermissionForbidden(dir, fi, 0o077); err == nil {
 		t.Fatal("a directory should be rejected")
+	}
+}
+
+func TestValidateFilePermissionForbiddenRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateFilePermissionForbidden(path, fi, 0o077); err == nil {
+		t.Fatal("a FIFO should be rejected: open(2) on it blocks")
 	}
 }

@@ -1,0 +1,149 @@
+name: Metrics Test (fork)
+
+# Fork only. go-test.yml runs without -v, so its log does not show which tests
+# ran, and its race job does not cover ./pkg/... .
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/metrics-test.local.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  metrics_test:
+    name: Metrics tests by name, race and coverage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Set up Go 1.27
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: 1.27
+          cache: false
+
+      - name: Apply the canonical build experiments
+        run: make -s print-goexperiment-env >> "$GITHUB_ENV"
+
+      - name: Run the metrics tests and check each name
+        env:
+          CGO_ENABLED: 0
+          TESTS: |
+            cmd TestConfigReplaceAcceptsOtherChangeWithCredentials
+            cmd TestConfigReplaceRefusesEndpointChange
+            cmd TestEndpointAcceptsPasswordOfFile
+            cmd TestEndpointConfigDefaults
+            cmd TestEndpointConfigKeys
+            cmd TestEndpointServesTLS
+            cmd TestEndpointSettingsChanged
+            cmd TestGetConfigReturnsEndpointSourceComplete
+            cmd TestMetricsStateFollowsActiveGeneration
+            cmd TestNodeWritePathRefusesEndpointChange
+            cmd TestScrapeErrorsAreLoggedAsErrors
+            cmd TestScrapeFollowsShutdown
+            cmd TestScrapeWithoutControlPlane
+            cmd TestStartMetricsEndpointDisabled
+            cmd TestStartMetricsEndpointInvalidConfigFailsClosed
+            cmd TestStartMetricsEndpointPortInUse
+            cmd TestStartMetricsEndpointRejectsHostName
+            cmd TestStartMetricsEndpointServesUnusualPaths
+            cmd TestStartMetricsEndpointWarnsOnExposedListener
+            cmd TestWarnExposedEndpointLoopback
+            common TestValidateFilePermissionForbidden
+            common TestValidateFilePermissionForbiddenRejectsFIFO
+            component/outbound/dialer TestAdvisoryProbeIsNotCounted
+            component/outbound/dialer TestCheck_CountersCountOnlyVerdicts
+            control TestDNSFreshCacheReplyCountsOneHit
+            control TestDNSLogRecordsSingleflightCacheResultAsCached
+            control TestDNSStaleReplyDuringRunningRefreshIsALazyHit
+            control TestDNSStaleServedRefreshCountsLazyHit
+            control TestDNSSuppressedNonPreferredCacheReplyIsNotAHit
+            control TestDNSSuppressedNonPreferredSingleflightReplyIsNotAHit
+            control TestDNSUpstreamQuestionMismatchCountsAsError
+            control TestDnsControllerConcurrencyInfo
+            control TestDnsControllerHandleWithResponseWriterCountsQuery
+            control TestDnsControllerRejectCounter
+            control TestDnsControllerUpstreamSnapshot
+            control TestDnsDialerSelectionFailureCreatesNoUpstreamSeries
+            control TestDnsInFlightReturnsToZero
+            control TestDnsLatencyHistogramSnapshotMonotonic
+            control TestDnsQueryOverTheConcurrencyLimitIsCountedAsRefused
+            control TestDnsSnapshotsOfNilController
+            control TestDnsUpstreamErrorKeepsFullAddress
+            control TestDnsUpstreamMetricLabelOmitsPath
+            control TestPostSingleflightPackedWriteIsNotAHitUnlessLeaderUsedCache
+            control TestShareCheckCountersAcrossReload
+            control TestUdpTaskPoolCount
+            pkg/metrics TestActiveDnsControllerReadsAgainWhenNil
+            pkg/metrics TestCollectDatapathPartialScan
+            pkg/metrics TestCollectDialerConvertsSnapshot
+            pkg/metrics TestCollectDirectSkipsPartialRead
+            pkg/metrics TestCollectDnsConvertsSnapshot
+            pkg/metrics TestCollectHooksMergesInvalidNames
+            pkg/metrics TestCollectHooksWithoutInterface
+            pkg/metrics TestCollectMemoryOmitsUnknown
+            pkg/metrics TestCollectOutboundsSkipsBlock
+            pkg/metrics TestConnCollectorDescribeIncludesPhase2Descriptors
+            pkg/metrics TestConnCollectorWithZeroControlPlaneHasNoOutboundSeries
+            pkg/metrics TestDescribeCoversRequiredMetrics
+            pkg/metrics TestDialerCollectorDescribeIncludesPhase2Descriptors
+            pkg/metrics TestDialerCollectorWithZeroControlPlaneExportsNothing
+            pkg/metrics TestDialerMetricNameSuffixesDuplicates
+            pkg/metrics TestDialerMetricNamesAreUnique
+            pkg/metrics TestDialerMetricNetworkTypesAreDistinct
+            pkg/metrics TestDnsCollectorDescribeIncludesPhase2Descriptors
+            pkg/metrics TestDnsCollectorWithoutControllerExportsNothing
+            pkg/metrics TestLabelsThatAreNotUTF8
+            pkg/metrics TestNoDescriptorExportsLinkLabel
+            pkg/metrics TestReadDialerScrape
+            pkg/metrics TestRegistryGathersWithoutControlPlane
+            pkg/metrics TestRegistryHasAllCollectors
+            pkg/metrics TestRuntimeCollectorDescribeIncludesRuntimeDescriptors
+            pkg/metrics TestRuntimeSnapshotConversion
+            pkg/metrics TestSystemCollectorExportsAllMetrics
+            pkg/metrics TestSystemCollectorZeroValueControlPlane
+            pkg/metricshttp TestBasicAuthMiddlewareAllowsValidCredentials
+            pkg/metricshttp TestBasicAuthMiddlewareRejectsMissingCredentials
+            pkg/metricshttp TestBasicAuthMiddlewareRejectsWrongCredentials
+            pkg/metricshttp TestEndpointHandlerServesUnusualPath
+            pkg/metricshttp TestEndpointServerTimeouts
+            pkg/metricshttp TestMetricsHandlerLimitsConcurrentScrapes
+            pkg/metricshttp TestNewEndpointServerServesPrometheusWithAuth
+            pkg/metricshttp TestNormalizePrometheusPath
+            pkg/metricshttp TestPrometheusHandlerSurvivesCollectorError
+        run: |
+          set -euo pipefail
+          missing=0
+          mapfile -t pkgs < <(awk 'NF {print $1}' <<< "$TESTS" | sort -u)
+          for pkg in "${pkgs[@]}"; do
+            names=$(awk -v p="$pkg" '$1 == p {print $2}' <<< "$TESTS")
+            go test -tags dae_stub_ebpf -count=1 -v -run "^($(paste -sd'|' <<< "$names"))\$" "./$pkg" | tee out.log
+            for name in $names; do
+              grep -q -- "^--- PASS: $name " out.log || { echo "::error::$pkg $name did not pass"; missing=1; }
+            done
+          done
+          exit "$missing"
+
+      - name: Race detector
+        env:
+          CGO_ENABLED: 1
+        run: go test -race -tags dae_stub_ebpf -count=1 ./pkg/metrics/... ./pkg/metricshttp/...
+
+      - name: Coverage
+        env:
+          CGO_ENABLED: 0
+        # The ./cmd tests start the endpoint, so they count for metricshttp.
+        run: |
+          go test -tags dae_stub_ebpf -count=1 -cover ./pkg/metrics
+          go test -tags dae_stub_ebpf -count=1 -coverpkg=./pkg/metricshttp -coverprofile=cover.out ./cmd ./pkg/metricshttp
+          go tool cover -func=cover.out | tail -n 1

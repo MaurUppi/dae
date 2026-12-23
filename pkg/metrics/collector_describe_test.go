@@ -1,16 +1,19 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package metrics
 
 import (
+	"errors"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/daeuniverse/dae/control"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -118,9 +121,11 @@ func TestConnCollectorDescribeIncludesPhase2Descriptors(t *testing.T) {
 		"dae_tcp_connections_active",
 		"dae_udp_endpoints_active",
 		"dae_udp_task_queues_active",
-		"dae_tcp_connections_total",
-		"dae_udp_connections_total",
+		"dae_connections_total",
+		"dae_outbound_errors_total",
 	})
+	requireNoDescriptor(t, names, "dae_tcp_connections_total")
+	requireNoDescriptor(t, names, "dae_udp_connections_total")
 }
 
 func TestRuntimeCollectorDescribeIncludesRuntimeDescriptors(t *testing.T) {
@@ -144,6 +149,7 @@ func TestNoDescriptorExportsLinkLabel(t *testing.T) {
 		"dialer":  NewDialerCollector(nil),
 		"conn":    NewConnCollector(nil),
 		"runtime": NewRuntimeCollector(nil),
+		"system":  NewSystemCollector(nil),
 	}
 	for collectorName, collector := range collectors {
 		labels := descriptorLabels(collector)
@@ -159,5 +165,40 @@ func TestNoDescriptorExportsLinkLabel(t *testing.T) {
 	// Keep the check non-vacuous: a labelled descriptor must parse.
 	if got := descriptorLabels(NewDialerCollector(nil))["dae_dialer_alive"]; !slices.Equal(got, []string{"group", "dialer", "network"}) {
 		t.Fatalf("dae_dialer_alive labels = %v", got)
+	}
+}
+
+func TestDescribeCoversRequiredMetrics(t *testing.T) {
+	names := descriptorNames(NewDnsCollector(nil))
+	maps.Copy(names, descriptorNames(NewDialerCollector(nil)))
+	requireDescriptors(t, names, []string{
+		"dae_dns_query_total",
+		"dae_dns_cache_hit_total",
+		"dae_dns_cache_lazy_hit_total",
+		"dae_dns_rejected_total",
+		"dae_dns_refused_total",
+		"dae_dns_concurrency_in_use",
+		"dae_dns_cache_entries",
+		"dae_dns_forwarder_cache_entries",
+		"dae_dns_forwarder_in_flight",
+		"dae_dns_upstream_query_total",
+		"dae_dns_upstream_err_total",
+		"dae_dns_response_latency_seconds",
+		"dae_dns_upstream_latency_seconds",
+		"dae_health_check_total",
+		"dae_health_check_failure_total",
+	})
+}
+
+func TestRegistryHasAllCollectors(t *testing.T) {
+	reg := NewRegistry(NewState(func() *control.ControlPlane { return nil }))
+	for _, collector := range []prometheus.Collector{
+		NewRuntimeCollector(nil), NewConnCollector(nil), NewDialerCollector(nil),
+		NewDnsCollector(nil), NewSystemCollector(nil),
+	} {
+		var registered prometheus.AlreadyRegisteredError
+		if err := reg.Register(collector); !errors.As(err, &registered) {
+			t.Fatalf("%T is not registered: Register = %v", collector, err)
+		}
 	}
 }
