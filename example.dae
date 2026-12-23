@@ -36,15 +36,16 @@ global {
 
     # Prometheus metrics endpoint. Set a listen address to enable it (disabled by default).
     # A change of an endpoint_* value needs a restart of dae; reload refuses it.
-    # A renewed certificate file also needs a restart.
+    # A change of the password file or certificate file content also needs a restart.
     # Metrics show runtime details: keep it on loopback, or set
-    # endpoint_username/endpoint_password and TLS first.
+    # endpoint_username/endpoint_password_file and TLS first.
     #endpoint_listen_address: '127.0.0.1:5556'
-    # Username and password must be set together.
+    # Username and password file must be set together.
     #endpoint_username: ''
-    #endpoint_password: ''
-    # TLS permission policy: the certificate must not be writable by group or
-    # others; the private key must not be accessible by group or others (e.g. 0600).
+    #endpoint_password_file: ''
+    # File permission policy: the certificate must not be writable by group or
+    # others; the private key and the password file must not be accessible by
+    # group or others (e.g. 0600).
     #endpoint_tls_certificate: ''
     #endpoint_tls_key: ''
     #endpoint_prometheus_path: /metrics

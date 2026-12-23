@@ -41,6 +41,14 @@ const (
 	hiddenSourceLabel = "<hidden source>"
 )
 
+// apiSecretPattern matches the listener secret inside an api { } block.
+//
+// The run up to "secret" treats a comment and a quoted literal as opaque units.
+// Without that, a "# }" comment ended the block early and left the real secret
+// in the output, and a commented-out "# secret: 'old'" was the match that got
+// redacted while the live one stayed visible.
+var apiSecretPattern = regexp.MustCompile(`(?s)(\bapi\s*\{(?:#[^\n]*\n|'[^'\n]*'|"[^"\n]*"|[^}#])*?\bsecret\s*:\s*)(?:'[^']*'|"[^"]*"|[^\s;}\n]+)`)
+
 // operationQueue is the subset of the operations adapter a write path needs: it
 // queues the reload and says what the completed operation must report.
 type operationQueue interface {
@@ -260,15 +268,13 @@ func rawSHA256(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// maskSource redacts the listener secret and the endpoint password. It reports
-// whether anything changed, which makes the content incomplete and suppresses
-// the ETag.
+// maskSource redacts the listener secret. It reports whether anything changed,
+// which makes the content incomplete and suppresses the ETag.
 func maskSource(content string) (string, bool) {
-	masked := config_parser.MaskValues(content, configRedacted,
-		config_parser.MaskRule{Key: "endpoint_password", Comments: true},
-		// A commented secret stays: example.dae has one, and a masked file has no ETag.
-		config_parser.MaskRule{Section: "api", Key: "secret"},
-	)
+	if !apiSecretPattern.MatchString(content) {
+		return content, false
+	}
+	masked := apiSecretPattern.ReplaceAllString(content, "${1}'"+configRedacted+"'")
 	return masked, masked != content
 }
 
@@ -678,10 +684,6 @@ func (e *configEditor) ReplaceConfigSource(ctx context.Context, req nativeapi.Re
 	}
 	if e.apiAtStart.Secret != "" && strings.Contains(req.Content, e.apiAtStart.Secret) {
 		return nativeapi.OperationAccepted{}, permissionDenied("source must not contain the listener secret", "listener_secret_in_content")
-	}
-	// A masked source that comes back must not make the placeholder the password.
-	if strings.Contains(req.Content, configRedacted) {
-		return nativeapi.OperationAccepted{}, permissionDenied("source must not contain the redaction placeholder; put the real value back", "redacted_placeholder_in_content")
 	}
 	if req.IfMatch != rawSHA256(target.raw) {
 		return nativeapi.OperationAccepted{}, &nativeapi.APIError{

@@ -90,6 +90,17 @@ func freeTCPAddr(t *testing.T) string {
 	return l.Addr().String()
 }
 
+// writePasswordFile writes content with mode, independent of the umask.
+func writePasswordFile(t *testing.T, content string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chmodTestFile(t, path, mode)
+	return path
+}
+
 // requireOneError checks that the endpoint did not start and said why once.
 func requireOneError(t *testing.T, server *http.Server, hook *logtest.Hook) {
 	t.Helper()
@@ -105,7 +116,8 @@ func requireOneError(t *testing.T, server *http.Server, hook *logtest.Hook) {
 
 func TestStartMetricsEndpointDisabled(t *testing.T) {
 	log, hook := logtest.NewNullLogger()
-	server := startMetricsEndpoint(&config.Global{EndpointUsername: "dae"}, newRuntimeSupervisor(nil), log)
+	g := &config.Global{EndpointUsername: "dae", EndpointPasswordFile: filepath.Join(t.TempDir(), "missing")}
+	server := startMetricsEndpoint(g, newRuntimeSupervisor(nil), log)
 	if server != nil {
 		_ = server.Close()
 		t.Fatalf("endpoint started on %s without a listen address", server.Addr)
@@ -130,12 +142,26 @@ func TestStartMetricsEndpointInvalidConfigFailsClosed(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	password := writePasswordFile(t, "s3cret-value\n", 0o600)
+	passwordDir := t.TempDir()
+	chmodTestFile(t, passwordDir, 0o700)
+	withPasswordFile := func(path string) config.Global {
+		return config.Global{EndpointUsername: "dae", EndpointPasswordFile: path}
+	}
 	for _, tc := range []struct {
 		name string
 		g    config.Global
 	}{
 		{"username only", config.Global{EndpointUsername: "dae"}},
-		{"password only", config.Global{EndpointPassword: "s3cret-value"}},
+		{"password file only", config.Global{EndpointPasswordFile: password}},
+		{"password file missing", withPasswordFile(password + ".none")},
+		{"password file is a directory", withPasswordFile(passwordDir)},
+		{"password file is a FIFO", withPasswordFile(fifo)},
+		{"password file readable by group", withPasswordFile(writePasswordFile(t, "s3cret-value", 0o640))},
+		{"password file readable by others", withPasswordFile(writePasswordFile(t, "s3cret-value", 0o604))},
+		{"password file executable by group", withPasswordFile(writePasswordFile(t, "s3cret-value", 0o610))},
+		{"password file empty", withPasswordFile(writePasswordFile(t, "", 0o600))},
+		{"password file white space only", withPasswordFile(writePasswordFile(t, " \t\r\n", 0o600))},
 		{"certificate only", config.Global{EndpointTlsCertificate: cert}},
 		{"key only", config.Global{EndpointTlsKey: key}},
 		{"key mode too open", config.Global{EndpointTlsCertificate: cert, EndpointTlsKey: openKey}},
@@ -145,7 +171,7 @@ func TestStartMetricsEndpointInvalidConfigFailsClosed(t *testing.T) {
 		{"certificate missing", config.Global{EndpointTlsCertificate: cert + ".none", EndpointTlsKey: key}},
 		{"key is a directory", config.Global{EndpointTlsCertificate: cert, EndpointTlsKey: t.TempDir()}},
 		{"key is a FIFO", config.Global{EndpointTlsCertificate: cert, EndpointTlsKey: fifo}},
-		{"username with a colon", config.Global{EndpointUsername: "da:e", EndpointPassword: "s3cret-value"}},
+		{"username with a colon", config.Global{EndpointUsername: "da:e", EndpointPasswordFile: password}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := freeTCPAddr(t)
@@ -159,6 +185,13 @@ func TestStartMetricsEndpointInvalidConfigFailsClosed(t *testing.T) {
 				requireOneError(t, server, hook)
 			case <-time.After(10 * time.Second):
 				t.Fatal("the start blocks")
+			}
+			// Stage check: a password row must not pass for a different reason.
+			if tc.g.EndpointUsername != "da:e" && (tc.g.EndpointUsername != "" || tc.g.EndpointPasswordFile != "") {
+				got := fmt.Sprint(hook.LastEntry().Data[logrus.ErrorKey])
+				if !strings.Contains(got, "endpoint_password_file") {
+					t.Errorf("error %q does not name endpoint_password_file", got)
+				}
 			}
 			if tc.g.EndpointUsername == "da:e" {
 				got := fmt.Sprint(hook.LastEntry().Data[logrus.ErrorKey])
@@ -198,7 +231,7 @@ func TestStartMetricsEndpointPortInUse(t *testing.T) {
 
 func TestStartMetricsEndpointWarnsOnExposedListener(t *testing.T) {
 	cert, key, _ := writeTestCert(t)
-	auth := config.Global{EndpointUsername: "dae", EndpointPassword: "s3cret-value"}
+	auth := config.Global{EndpointUsername: "dae", EndpointPasswordFile: writePasswordFile(t, "s3cret-value", 0o600)}
 	for _, tc := range []struct {
 		name      string
 		listen    string
@@ -328,7 +361,7 @@ func TestEndpointSettingsChanged(t *testing.T) {
 	}{
 		{"listen address", enabled, func(g *config.Global) { g.EndpointListenAddress = "127.0.0.1:5557" }, true},
 		{"username", enabled, func(g *config.Global) { g.EndpointUsername = "dae" }, true},
-		{"password", enabled, func(g *config.Global) { g.EndpointPassword = "secret" }, true},
+		{"password file", enabled, func(g *config.Global) { g.EndpointPasswordFile = "password" }, true},
 		{"tls certificate", enabled, func(g *config.Global) { g.EndpointTlsCertificate = "cert.pem" }, true},
 		{"tls key", enabled, func(g *config.Global) { g.EndpointTlsKey = "key.pem" }, true},
 		{"prometheus path", enabled, func(g *config.Global) { g.EndpointPrometheusPath = "/other" }, true},
@@ -345,6 +378,45 @@ func TestEndpointSettingsChanged(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEndpointAcceptsPasswordOfFile(t *testing.T) {
+	const password = `pa#ss'w"o,rd`
+	g := &config.Global{
+		EndpointListenAddress: "127.0.0.1:0",
+		EndpointUsername:      "dae",
+		EndpointPasswordFile:  writePasswordFile(t, " \t"+password+"\r\n", 0o400),
+	}
+	server := startTestEndpoint(t, g, newRuntimeSupervisor(nil))
+	requireStatus := func(given string, want int) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth("dae", given)
+		resp, err := testHTTPClient().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("password %q: status=%d want=%d", given, resp.StatusCode, want)
+		}
+	}
+	requireStatus(password, http.StatusOK)
+	requireStatus(password+"x", http.StatusUnauthorized)
+	requireStatus(password+"\r\n", http.StatusUnauthorized)
+
+	// The endpoint reads the file one time, when it starts.
+	const other = "other-password"
+	chmodTestFile(t, g.EndpointPasswordFile, 0o600)
+	if err := os.WriteFile(g.EndpointPasswordFile, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chmodTestFile(t, g.EndpointPasswordFile, 0o400)
+	requireStatus(password, http.StatusOK)
+	requireStatus(other, http.StatusUnauthorized)
 }
 
 // startTestEndpoint fails the test when the endpoint does not start.
@@ -400,7 +472,7 @@ func TestEndpointConfigKeys(t *testing.T) {
 	sections, err := config_parser.Parse(`global {
   endpoint_listen_address: '127.0.0.1:5556'
   endpoint_username: 'user'
-  endpoint_password: 'pass'
+  endpoint_password_file: '/etc/dae/password'
   endpoint_tls_certificate: '/etc/dae/cert.pem'
   endpoint_tls_key: '/etc/dae/key.pem'
   endpoint_prometheus_path: '/custom'
@@ -416,7 +488,7 @@ func TestEndpointConfigKeys(t *testing.T) {
 	for _, tc := range []struct{ key, got, want string }{
 		{"endpoint_listen_address", g.EndpointListenAddress, "127.0.0.1:5556"},
 		{"endpoint_username", g.EndpointUsername, "user"},
-		{"endpoint_password", g.EndpointPassword, "pass"},
+		{"endpoint_password_file", g.EndpointPasswordFile, "/etc/dae/password"},
 		{"endpoint_tls_certificate", g.EndpointTlsCertificate, "/etc/dae/cert.pem"},
 		{"endpoint_tls_key", g.EndpointTlsKey, "/etc/dae/key.pem"},
 		{"endpoint_prometheus_path", g.EndpointPrometheusPath, "/custom"},
@@ -477,7 +549,7 @@ func TestStartMetricsEndpointServesUnusualPaths(t *testing.T) {
 			g := &config.Global{
 				EndpointListenAddress:  "127.0.0.1:0",
 				EndpointUsername:       "dae",
-				EndpointPassword:       "secret",
+				EndpointPasswordFile:   writePasswordFile(t, "secret", 0o600),
 				EndpointPrometheusPath: tc.configured,
 			}
 			server := startTestEndpoint(t, g, newRuntimeSupervisor(newTestRuntimeGeneration()))

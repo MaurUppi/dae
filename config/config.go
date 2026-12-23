@@ -69,7 +69,7 @@ type Global struct {
 
 	EndpointListenAddress  string `mapstructure:"endpoint_listen_address"`
 	EndpointUsername       string `mapstructure:"endpoint_username"`
-	EndpointPassword       string `mapstructure:"endpoint_password"`
+	EndpointPasswordFile   string `mapstructure:"endpoint_password_file"`
 	EndpointTlsCertificate string `mapstructure:"endpoint_tls_certificate"`
 	EndpointTlsKey         string `mapstructure:"endpoint_tls_key"`
 	EndpointPrometheusPath string `mapstructure:"endpoint_prometheus_path" default:"/metrics"`

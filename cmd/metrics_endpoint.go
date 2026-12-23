@@ -26,7 +26,6 @@ func endpointConfig(g *config.Global) metricshttp.EndpointConfig {
 	return metricshttp.EndpointConfig{
 		ListenAddress:  g.EndpointListenAddress,
 		Username:       g.EndpointUsername,
-		Password:       g.EndpointPassword,
 		TlsCertificate: g.EndpointTlsCertificate,
 		TlsKey:         g.EndpointTlsKey,
 		PrometheusPath: g.EndpointPrometheusPath,
@@ -40,7 +39,12 @@ func startMetricsEndpoint(g *config.Global, supervisor *runtimeSupervisor, log *
 	if cfg.ListenAddress == "" {
 		return nil
 	}
-	listener, err := listenMetricsEndpoint(cfg)
+	password, err := readEndpointPasswordFile(g)
+	cfg.Password = password
+	var listener net.Listener
+	if err == nil {
+		listener, err = listenMetricsEndpoint(cfg)
+	}
 	if err != nil {
 		log.WithError(err).Errorln("Failed to start the metrics endpoint")
 		return nil
@@ -71,9 +75,6 @@ func activeControlPlane(supervisor *runtimeSupervisor) func() *control.ControlPl
 
 // listenMetricsEndpoint binds only when the settings are safe to serve.
 func listenMetricsEndpoint(cfg metricshttp.EndpointConfig) (net.Listener, error) {
-	if (cfg.Username == "") != (cfg.Password == "") {
-		return nil, errors.New("endpoint_username and endpoint_password must be set together")
-	}
 	// Basic auth cuts the credentials at the first colon.
 	if strings.Contains(cfg.Username, ":") {
 		return nil, errors.New("endpoint_username must not contain ':'")
@@ -85,6 +86,34 @@ func listenMetricsEndpoint(cfg metricshttp.EndpointConfig) (net.Listener, error)
 		return nil, err
 	}
 	return metricshttp.Listen(cfg)
+}
+
+// readEndpointPasswordFile keeps the password out of the configuration text,
+// which the native API returns and error messages quote.
+func readEndpointPasswordFile(g *config.Global) (string, error) {
+	path := g.EndpointPasswordFile
+	if (g.EndpointUsername == "") != (path == "") {
+		return "", errors.New("endpoint_username and endpoint_password_file must be set together")
+	}
+	if path == "" {
+		return "", nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid endpoint_password_file: %w", err)
+	}
+	if err = common.ValidateFilePermissionForbidden(path, info, 0o077); err != nil {
+		return "", fmt.Errorf("invalid endpoint_password_file: %w", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid endpoint_password_file: %w", err)
+	}
+	password := strings.TrimSpace(string(raw))
+	if password == "" {
+		return "", fmt.Errorf("invalid endpoint_password_file: %v is empty", path)
+	}
+	return password, nil
 }
 
 func validateEndpointTLSFiles(cfg metricshttp.EndpointConfig) error {
@@ -160,5 +189,5 @@ func endpointSettingsChanged(old, next *config.Global) bool {
 	if old.EndpointListenAddress == "" && next.EndpointListenAddress == "" {
 		return false
 	}
-	return endpointConfig(old) != endpointConfig(next)
+	return endpointConfig(old) != endpointConfig(next) || old.EndpointPasswordFile != next.EndpointPasswordFile
 }

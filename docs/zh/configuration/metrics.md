@@ -14,7 +14,7 @@ global {
     # ...
     endpoint_listen_address: '127.0.0.1:5556'
     endpoint_username: 'metrics'
-    endpoint_password: '<PASSWORD>'
+    endpoint_password_file: '/path/to/endpoint-password'
     endpoint_tls_certificate: '/path/to/endpoint.crt'
     endpoint_tls_key: '/path/to/endpoint.key'
     endpoint_prometheus_path: /metrics
@@ -24,8 +24,8 @@ global {
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `endpoint_listen_address` | 空（关闭） | 监听的 `host:port`。留空则端点保持关闭。host 必须是 IP 地址、`localhost` 或留空（全部地址）。 |
-| `endpoint_username` | 空 | Basic auth 用户名。需与 `endpoint_password` 同时设置。不能包含 `:`。 |
-| `endpoint_password` | 空 | Basic auth 密码。需与 `endpoint_username` 同时设置。 |
+| `endpoint_username` | 空 | Basic auth 用户名。需与 `endpoint_password_file` 同时设置。不能包含 `:`。 |
+| `endpoint_password_file` | 空 | 存放 Basic auth 密码的文件。需与 `endpoint_username` 同时设置。 |
 | `endpoint_tls_certificate` | 空 | PEM 格式的证书文件。需与 `endpoint_tls_key` 同时设置。 |
 | `endpoint_tls_key` | 空 | PEM 格式的私钥文件。需与 `endpoint_tls_certificate` 同时设置。 |
 | `endpoint_prometheus_path` | `/metrics` | 端点的 URL 路径。缺少前导 `/` 时会自动补上。其他路径返回 404。 |
@@ -34,36 +34,36 @@ global {
 
 - 错误的端点设置不会让 dae 停止。端点保持关闭，dae 会把 `Failed to start the metrics endpoint`
   和错误写入日志。`dae validate` 不会报告这些错误。
+- 未知的键会使整个配置无效，dae 不会启动。`endpoint_password` 这个键不存在，请使用 `endpoint_password_file`。
 - 修改 `endpoint_*` 的值需要重启。当某个 `endpoint_*` 值发生变化，且变化前或变化后端点处于开启状态时，
   reload 会被拒绝，并提示 `endpoint settings changed; restart dae to apply them`。
-- 证书文件续期后同样需要重启。dae 在端点启动时读取证书。
+- 修改密码文件的内容或证书文件续期后，同样需要重启。dae 在端点启动时读取这些文件。
 - `endpoint_listen_address` 中除 `localhost` 外的域名会被拒绝。请使用 IP 地址、`localhost` 或留空的 host。
 
 ## 认证与 TLS
 
-- 设置 `endpoint_username` 时开启 Basic auth。必须同时设置 `endpoint_username` 和 `endpoint_password`；
-  只设置其中一个时，端点不会启动。
+- 设置 `endpoint_username` 时开启 Basic auth。必须同时设置 `endpoint_username` 和
+  `endpoint_password_file`；只设置其中一个时，端点不会启动。
+- 密码文件中只写密码。dae 会去掉开头和结尾的空白与换行。文件为空时报错。
+- `endpoint_password_file` 要填绝对路径，不要填密码本身。日志和原生 API 都可能显示这个值。
+- 不要把密码文件放在 `api.ui` 目录中：原生 API 提供该目录中的文件时不需要 token。文件名也不要以 `.dae` 结尾：
+  配置可以包含（include）这类文件，错误信息可能因此显示其中的内容。
 - 用户名不能包含 `:`。
 - 设置 `endpoint_tls_certificate` 时开启 TLS。两个 TLS 设置必须同时存在，否则端点不会启动。
   最低 TLS 版本为 1.2。
 - dae 在打开端口之前检查文件权限：
   - 证书不能对 group 或 others 可写。
-  - 私钥不能对 group 或 others 可访问。私钥请使用 `0600`。
-  - 两个文件都必须是普通文件。
+  - 私钥和密码文件不能对 group 或 others 可访问。请使用 `0600`。
+  - 这些文件都必须是普通文件。
 - 如果监听地址不是 loopback，且缺少认证或 TLS，dae 会记录一条警告。请监听 loopback，或同时使用认证和 TLS。
 - TLS 设置就是上面示例中的两行 `endpoint_tls_*`。dae 不会生成证书或私钥。
 
 ## 原生 API 与端点设置
 
-原生 API 在返回配置源时会隐藏敏感值（`GET /api/v1/config/sources/{id}`）。
-
-- `endpoint_password` 会被替换为 `'<redacted>'`，注释中的值也一样。
-- `api.secret` 会被替换为 `'<redacted>'`，但注释中的不会。被注释掉的 `api.secret` 行会原样返回，
-  所以不要在注释里保留真实的 secret。
-- 被遮盖的配置源不返回 `ETag` 头。ETag 是原始文件的 SHA-256，`PUT`
-  （`PUT /api/v1/config/sources/{id}`）需要带上该值作为 `If-Match`。
-- 内容中仍含 `<redacted>` 的 `PUT` 会被拒绝，返回 403（`permission_denied`）。写入前请填回真实的值。
-- 变化前或变化后端点处于开启状态时，修改 `endpoint_*` 值的 `PUT` 会被拒绝，返回 403（`permission_denied`）。请手工编辑文件并重启 dae。
+- 原生 API 会返回配置文件的原文（`GET /api/v1/config/sources/{id}`），只隐藏 `api.secret`。因此配置中只写密码文件的路径。
+  不要把密码写进配置文件，注释中也不要写。
+- 变化前或变化后端点处于开启状态时，修改 `endpoint_*` 值的 `PUT`（`PUT /api/v1/config/sources/{id}`）会被拒绝，
+  返回 403（`permission_denied`）。请手工编辑文件并重启 dae。
 
 ## 指标表
 

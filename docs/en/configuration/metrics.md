@@ -18,7 +18,7 @@ global {
     # ...
     endpoint_listen_address: '127.0.0.1:5556'
     endpoint_username: 'metrics'
-    endpoint_password: '<PASSWORD>'
+    endpoint_password_file: '/path/to/endpoint-password'
     endpoint_tls_certificate: '/path/to/endpoint.crt'
     endpoint_tls_key: '/path/to/endpoint.key'
     endpoint_prometheus_path: /metrics
@@ -28,8 +28,8 @@ global {
 | Field | Default | Description |
 |---|---|---|
 | `endpoint_listen_address` | empty (off) | `host:port` to listen on. Empty keeps the endpoint off. The host must be an IP address, `localhost` or empty (all addresses). |
-| `endpoint_username` | empty | Basic auth user name. Set it together with `endpoint_password`. It must not contain `:`. |
-| `endpoint_password` | empty | Basic auth password. Set it together with `endpoint_username`. |
+| `endpoint_username` | empty | Basic auth user name. Set it together with `endpoint_password_file`. It must not contain `:`. |
+| `endpoint_password_file` | empty | File that holds the Basic auth password. Set it together with `endpoint_username`. |
 | `endpoint_tls_certificate` | empty | PEM certificate file. Set it together with `endpoint_tls_key`. |
 | `endpoint_tls_key` | empty | PEM private key file. Set it together with `endpoint_tls_certificate`. |
 | `endpoint_prometheus_path` | `/metrics` | URL path of the endpoint. A missing leading `/` is added. Other paths return 404. |
@@ -39,25 +39,35 @@ global {
 - A wrong endpoint setting does not stop dae. The endpoint stays off, and dae writes
   `Failed to start the metrics endpoint` with the error to the log. `dae validate`
   does not report these errors.
+- An unknown key makes the full configuration invalid, and dae does not start. The key
+  `endpoint_password` does not exist. Use `endpoint_password_file`.
 - Changing an `endpoint_*` value needs a restart. A reload is refused with
   `endpoint settings changed; restart dae to apply them` when an `endpoint_*` value
   differs and the endpoint is on before or after the change.
-- A renewed certificate file needs a restart too. dae reads the certificate when the
-  endpoint starts.
+- A change of the password file or a renewed certificate file needs a restart too. dae
+  reads these files when the endpoint starts.
 - A host name other than `localhost` in `endpoint_listen_address` is refused. Use an
   IP address, `localhost` or an empty host.
 
 ## Authentication and TLS
 
 - Basic auth is on when `endpoint_username` is set. Both `endpoint_username` and
-  `endpoint_password` must be set. If only one is set, the endpoint does not start.
+  `endpoint_password_file` must be set. If only one is set, the endpoint does not start.
+- The password file contains only the password. dae removes white space and line breaks
+  at the start and at the end. An empty file is an error.
+- Set `endpoint_password_file` to an absolute path, not to the password. The log and the
+  native API can show this value.
+- Do not put the password file in the `api.ui` directory: the native API serves the files
+  of that directory without a token. Do not use the extension `.dae`: a configuration can
+  include such a file, and an error message can then show its text.
 - The username must not contain `:`.
 - TLS is on when `endpoint_tls_certificate` is set. Both TLS settings must be set, or
   the endpoint does not start. The minimum TLS version is 1.2.
 - dae checks the file permissions before it opens the port:
   - The certificate must not be writable by group or others.
-  - The key must not be accessible by group or others. Use `0600` for the key.
-  - Both files must be regular files.
+  - The key and the password file must not be accessible by group or others. Use `0600`
+    for them.
+  - All these files must be regular files.
 - If the listen address is not a loopback address and authentication or TLS is
   missing, dae logs a warning. Listen on loopback, or use authentication and TLS.
 - The TLS settings are the two `endpoint_tls_*` lines of the example above. dae does
@@ -65,18 +75,13 @@ global {
 
 ## Native API and the endpoint settings
 
-The native API hides secrets when it returns a config source
-(`GET /api/v1/config/sources/{id}`).
-
-- `endpoint_password` is replaced with `'<redacted>'`, also in comments.
-- `api.secret` is replaced with `'<redacted>'`, but not in comments. A commented
-  `api.secret` line is returned as it is, so do not keep a real secret in a comment.
-- A masked source has no `ETag` header. The ETag is the SHA-256 of the raw file, and
-  a `PUT` (`PUT /api/v1/config/sources/{id}`) needs an `If-Match` with that value.
-- A `PUT` whose content still contains `<redacted>` is refused with 403
-  (`permission_denied`). Put the real value back before you write.
-- A `PUT` that changes an `endpoint_*` value is refused with 403
-  (`permission_denied`) when the endpoint is on before or after the change. Edit the file by hand and restart dae.
+- The native API returns the text of the configuration files
+  (`GET /api/v1/config/sources/{id}`). It hides only `api.secret`. For this reason, the configuration holds only the
+  path of the password file. Do not write the password in a configuration file, also not
+  in a comment.
+- A `PUT` (`PUT /api/v1/config/sources/{id}`) that changes an `endpoint_*` value is refused
+  with 403 (`permission_denied`) when the endpoint is on before or after the change. Edit
+  the file by hand and restart dae.
 
 ## Metrics table
 
