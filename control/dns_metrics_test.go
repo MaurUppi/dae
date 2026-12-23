@@ -1,16 +1,21 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package control
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"math"
 	"net"
+	"slices"
+	"strings"
 	"testing"
 
+	componentdns "github.com/daeuniverse/dae/component/dns"
 	dnsmessage "github.com/miekg/dns"
 	"github.com/sirupsen/logrus"
 )
@@ -142,5 +147,177 @@ func TestDnsControllerConcurrencyInfo(t *testing.T) {
 
 	if inUse := c.ConcurrencyInUse(); inUse != 2 {
 		t.Fatalf("unexpected concurrency in-use: got=%d want=2", inUse)
+	}
+}
+
+// exchangeTestController answers each forward with forward and accepts the reply.
+func exchangeTestController(t *testing.T, forward func() (*dnsmessage.Msg, error)) *DnsController {
+	t.Helper()
+	installCorpusDnsForwarderFactory(t, func(_ *componentdns.Upstream, _ dialArgument, _ *logrus.Logger) (DnsForwarder, error) {
+		return &stubDnsForwarder{forward: func(context.Context, []byte) (*dnsmessage.Msg, error) {
+			return forward()
+		}}, nil
+	})
+	return newCorpusControllerWithDefaultChooser(t, truncatedTestConfig())
+}
+
+func exchangeTestQuery(t *testing.T) []byte {
+	t.Helper()
+	data, err := corpusDnsQuery(0x1201, "metric.test.", dnsmessage.TypeA).Pack()
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	return data
+}
+
+func TestDnsUpstreamMetricLabelOmitsPath(t *testing.T) {
+	doh := func(host, path string) *componentdns.Upstream {
+		return &componentdns.Upstream{Scheme: "https", Hostname: host, Port: 443, Path: path}
+	}
+	for _, tc := range []struct {
+		name      string
+		upstreams []*componentdns.Upstream
+		label     string
+	}{
+		{"DoH with a path", []*componentdns.Upstream{doh("doh.example", "/dns-query/secret-token")}, "https://doh.example:443"},
+		{"two paths on one host", []*componentdns.Upstream{doh("doh.example", "/a"), doh("doh.example", "/b")}, "https://doh.example:443"},
+		{"IPv6 host", []*componentdns.Upstream{doh("2001:db8::1", "/dns-query")}, "https://[2001:db8::1]:443"},
+		{"plain UDP upstream", []*componentdns.Upstream{{Scheme: "udp", Hostname: "192.0.2.53", Port: 53}}, "udp://192.0.2.53:53"},
+		{"asis", []*componentdns.Upstream{nil}, "asis"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := exchangeTestController(t, func() (*dnsmessage.Msg, error) {
+				return dnsAResponseMsg("metric.test.", "203.0.113.7"), nil
+			})
+			for _, upstream := range tc.upstreams {
+				if _, err := c.resolveDNSUpstream(context.Background(), 0, defaultUdpRequest(), exchangeTestQuery(t), upstream); err != nil {
+					t.Fatalf("resolveDNSUpstream: %v", err)
+				}
+			}
+			snapshot := c.DnsUpstreamSnapshot()
+			if len(snapshot) != 1 || snapshot[tc.label].QueryTotal != uint64(len(tc.upstreams)) {
+				t.Fatalf("upstream series = %v, want only %q with %d queries", slices.Collect(maps.Keys(snapshot)), tc.label, len(tc.upstreams))
+			}
+		})
+	}
+}
+
+func TestDnsUpstreamErrorKeepsFullAddress(t *testing.T) {
+	c := exchangeTestController(t, func() (*dnsmessage.Msg, error) {
+		return dnsAResponseMsg("other.test.", "203.0.113.7"), nil
+	})
+	upstream := &componentdns.Upstream{Scheme: "https", Hostname: "doh.example", Port: 443, Path: "/dns-query/secret-token"}
+
+	_, err := c.resolveDNSUpstream(context.Background(), 0, defaultUdpRequest(), exchangeTestQuery(t), upstream)
+
+	if err == nil || !strings.Contains(err.Error(), "https://doh.example:443/dns-query/secret-token") {
+		t.Fatalf("error = %v, want the full upstream address", err)
+	}
+	if got := c.DnsUpstreamSnapshot()["https://doh.example:443"].ErrTotal; got != 1 {
+		t.Fatalf("upstream err = %d, want 1", got)
+	}
+}
+
+func TestDnsQueryOverTheConcurrencyLimitIsCountedAsRefused(t *testing.T) {
+	c := newMetricsTestController(t)
+	c.concurrencyLimiter = make(chan struct{}, 1)
+	c.concurrencyLimiter <- struct{}{}
+
+	err := c.HandleWithResponseWriter_(context.Background(),
+		corpusDnsQuery(0x1203, "metric.test.", dnsmessage.TypeA), defaultUdpRequest(), &noopDNSResponseWriter{})
+
+	if !errors.Is(err, ErrDNSQueryConcurrencyLimitExceeded) {
+		t.Fatalf("error = %v, want the concurrency limit error", err)
+	}
+	counters := c.DnsCountersSnapshot()
+	if counters.RefusedTotal != 1 || counters.QueryTotal != 1 {
+		t.Fatalf("refused=%d query=%d, want 1 and 1", counters.RefusedTotal, counters.QueryTotal)
+	}
+}
+
+func TestDnsDialerSelectionFailureCreatesNoUpstreamSeries(t *testing.T) {
+	c := newCorpusDnsController(t, truncatedTestConfig())
+	setScopedBestDialerChooser(c, func(context.Context, DnsRequestSnapshot, *componentdns.Upstream) (*dialArgument, error) {
+		return nil, errors.New("no dialer")
+	})
+
+	if _, err := c.resolveDNSUpstream(context.Background(), 0, defaultUdpRequest(), exchangeTestQuery(t), nil); err == nil {
+		t.Fatal("expected the dialer selection error")
+	}
+
+	if got := c.DnsUpstreamSnapshot(); len(got) != 0 {
+		t.Fatalf("upstream series = %v, want none", got)
+	}
+}
+
+func TestDnsSnapshotsOfNilController(t *testing.T) {
+	for name, c := range map[string]*DnsController{"nil controller": nil, "nil store": {}} {
+		t.Run(name, func(t *testing.T) {
+			if got := c.DnsCountersSnapshot(); got != (DnsCountersSnapshot{}) {
+				t.Fatalf("counters = %+v, want zero", got)
+			}
+			if got := c.DnsResponseLatencySnapshot(); got.Count != 0 || got.Sum != 0 || len(got.Buckets) != 0 {
+				t.Fatalf("latency = %+v, want zero", got)
+			}
+			if got := c.DnsUpstreamSnapshot(); len(got) != 0 {
+				t.Fatalf("upstreams = %v, want none", got)
+			}
+			if c.ConcurrencyInUse() != 0 || c.ForwarderCacheInfo() != 0 {
+				t.Fatal("gauges of a controller without a store must be 0")
+			}
+		})
+	}
+}
+
+func TestDnsInFlightReturnsToZero(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		forward func() (*dnsmessage.Msg, error)
+		wantErr bool
+		panics  bool
+	}{
+		{name: "upstream success", forward: func() (*dnsmessage.Msg, error) {
+			return dnsAResponseMsg("metric.test.", "203.0.113.7"), nil
+		}},
+		{name: "upstream error", wantErr: true, forward: func() (*dnsmessage.Msg, error) {
+			return nil, errors.New("upstream down")
+		}},
+		{name: "panicking forwarder", panics: true, forward: func() (*dnsmessage.Msg, error) {
+			panic("forwarder panic")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *DnsController
+			var during, duringUpstream int
+			c = exchangeTestController(t, func() (*dnsmessage.Msg, error) {
+				during = c.ConcurrencyInUse()
+				duringUpstream = int(c.DnsUpstreamSnapshot()["asis"].InFlight)
+				return tc.forward()
+			})
+
+			func() {
+				defer func() {
+					if recovered := recover(); (recovered != nil) != tc.panics {
+						t.Errorf("recovered = %v, want panic %v", recovered, tc.panics)
+					}
+				}()
+				err := c.HandleWithResponseWriter_(context.Background(),
+					corpusDnsQuery(0x1202, "metric.test.", dnsmessage.TypeA), defaultUdpRequest(), &noopDNSResponseWriter{})
+				if (err != nil) != tc.wantErr {
+					t.Errorf("error = %v, want error %v", err, tc.wantErr)
+				}
+			}()
+
+			if during != 1 || duringUpstream != 1 {
+				t.Fatalf("during the forward: concurrency=%d upstream=%d, want 1 and 1", during, duringUpstream)
+			}
+			upstream := c.DnsUpstreamSnapshot()["asis"]
+			if tc.wantErr && upstream.ErrTotal != 1 {
+				t.Fatalf("upstream err = %d, want 1", upstream.ErrTotal)
+			}
+			if c.ConcurrencyInUse() != 0 || upstream.InFlight != 0 {
+				t.Fatalf("after the forward: concurrency=%d upstream=%d, want 0 and 0", c.ConcurrencyInUse(), upstream.InFlight)
+			}
+		})
 	}
 }

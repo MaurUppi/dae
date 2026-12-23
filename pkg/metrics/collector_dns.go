@@ -1,13 +1,12 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package metrics
 
 import (
-	"sort"
-
+	"github.com/daeuniverse/dae/control"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -29,87 +28,35 @@ type DnsCollector struct {
 	upstreamLatency   *prometheus.Desc
 }
 
+// dnsScrape is what one scrape reads from the DNS controller.
+type dnsScrape struct {
+	cacheEntries     int
+	concurrencyInUse int
+	forwarderCache   int
+	counters         control.DnsCountersSnapshot
+	latency          control.DnsHistogramSnapshot
+	upstreams        map[string]control.DnsUpstreamMetricsSnapshot
+}
+
 func NewDnsCollector(state *State) *DnsCollector {
+	desc := func(name, help string, labels ...string) *prometheus.Desc {
+		return prometheus.NewDesc("dae_dns_"+name, help, labels, nil)
+	}
 	return &DnsCollector{
-		state: state,
-		cacheEntries: prometheus.NewDesc(
-			"dae_dns_cache_entries",
-			"Current number of entries in the DNS response cache",
-			nil,
-			nil,
-		),
-		concurrencyInUse: prometheus.NewDesc(
-			"dae_dns_concurrency_in_use",
-			"The number of client DNS queries currently being handled by dae",
-			nil,
-			nil,
-		),
-		forwarderCache: prometheus.NewDesc(
-			"dae_dns_forwarder_cache_entries",
-			"Current number of cached DNS forwarder connections",
-			nil,
-			nil,
-		),
-		forwarderInFlight: prometheus.NewDesc(
-			"dae_dns_forwarder_in_flight",
-			"The number of DNS queries currently being forwarded to the upstream",
-			[]string{"upstream"},
-			nil,
-		),
-		queryTotal: prometheus.NewDesc(
-			"dae_dns_query_total",
-			"Total number of DNS queries handled by dae",
-			nil,
-			nil,
-		),
-		cacheHitTotal: prometheus.NewDesc(
-			"dae_dns_cache_hit_total",
-			"Total number of DNS queries answered from the response cache, including stale (lazy) hits also counted in dae_dns_cache_lazy_hit_total",
-			nil,
-			nil,
-		),
-		cacheLazyHitTotal: prometheus.NewDesc(
-			"dae_dns_cache_lazy_hit_total",
-			"Total number of stale DNS cache responses served while a background refresh is triggered",
-			nil,
-			nil,
-		),
-		upstreamQuery: prometheus.NewDesc(
-			"dae_dns_upstream_query_total",
-			"Total number of DNS upstream forwarding attempts",
-			[]string{"upstream"},
-			nil,
-		),
-		upstreamErr: prometheus.NewDesc(
-			"dae_dns_upstream_err_total",
-			"Total number of failed DNS upstream forwarding attempts",
-			[]string{"upstream"},
-			nil,
-		),
-		rejectedTotal: prometheus.NewDesc(
-			"dae_dns_rejected_total",
-			"Total number of rejected DNS responses",
-			nil,
-			nil,
-		),
-		refusedTotal: prometheus.NewDesc(
-			"dae_dns_refused_total",
-			"Total number of refused DNS responses due to overload protection",
-			nil,
-			nil,
-		),
-		responseLatency: prometheus.NewDesc(
-			"dae_dns_response_latency_seconds",
-			"End-to-end DNS handling latency in seconds",
-			nil,
-			nil,
-		),
-		upstreamLatency: prometheus.NewDesc(
-			"dae_dns_upstream_latency_seconds",
-			"DNS upstream forwarding latency in seconds",
-			[]string{"upstream"},
-			nil,
-		),
+		state:             state,
+		cacheEntries:      desc("cache_entries", "Current number of entries in the DNS response cache"),
+		concurrencyInUse:  desc("concurrency_in_use", "The number of client DNS queries currently being handled by dae"),
+		forwarderCache:    desc("forwarder_cache_entries", "Current number of cached DNS forwarder connections"),
+		forwarderInFlight: desc("forwarder_in_flight", "The number of DNS queries currently being forwarded to the upstream", "upstream"),
+		queryTotal:        desc("query_total", "Total number of DNS queries handled by dae"),
+		cacheHitTotal:     desc("cache_hit_total", "Total number of DNS queries answered from the response cache, including stale (lazy) hits also counted in dae_dns_cache_lazy_hit_total"),
+		cacheLazyHitTotal: desc("cache_lazy_hit_total", "Total number of stale DNS cache responses served"),
+		upstreamQuery:     desc("upstream_query_total", "Total number of DNS upstream forwarding attempts", "upstream"),
+		upstreamErr:       desc("upstream_err_total", "Total number of failed DNS upstream forwarding attempts", "upstream"),
+		rejectedTotal:     desc("rejected_total", "Total number of DNS queries rejected by a DNS request rule"),
+		refusedTotal:      desc("refused_total", "Total number of refused DNS responses due to overload protection"),
+		responseLatency:   desc("response_latency_seconds", "End-to-end DNS handling latency in seconds"),
+		upstreamLatency:   desc("upstream_latency_seconds", "DNS upstream forwarding latency in seconds", "upstream"),
 	}
 }
 
@@ -130,51 +77,68 @@ func (c *DnsCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *DnsCollector) Collect(ch chan<- prometheus.Metric) {
-	if c.state == nil {
-		return
-	}
 	cp := c.state.GetControlPlane()
 	if cp == nil {
 		return
 	}
-	dc := cp.ActiveDnsController()
+	dc := activeDnsController(cp.ActiveDnsController)
 	if dc == nil {
 		return
 	}
-
-	ch <- prometheus.MustNewConstMetric(c.cacheEntries, prometheus.GaugeValue, float64(dc.CacheSize()))
-	ch <- prometheus.MustNewConstMetric(c.concurrencyInUse, prometheus.GaugeValue, float64(dc.ConcurrencyInUse()))
-
-	forwarderCount := dc.ForwarderCacheInfo()
-	ch <- prometheus.MustNewConstMetric(c.forwarderCache, prometheus.GaugeValue, float64(forwarderCount))
-
-	counters := dc.DnsCountersSnapshot()
-	ch <- prometheus.MustNewConstMetric(c.queryTotal, prometheus.CounterValue, float64(counters.QueryTotal))
-	ch <- prometheus.MustNewConstMetric(c.cacheHitTotal, prometheus.CounterValue, float64(counters.CacheHitTotal))
-	ch <- prometheus.MustNewConstMetric(c.cacheLazyHitTotal, prometheus.CounterValue, float64(counters.CacheLazyHitTotal))
-	ch <- prometheus.MustNewConstMetric(c.rejectedTotal, prometheus.CounterValue, float64(counters.RejectedTotal))
-	ch <- prometheus.MustNewConstMetric(c.refusedTotal, prometheus.CounterValue, float64(counters.RefusedTotal))
-
-	latency := dc.DnsResponseLatencySnapshot()
-	ch <- prometheus.MustNewConstHistogram(c.responseLatency, latency.Count, latency.Sum, latency.Buckets)
-
-	upstreamSnapshot := dc.DnsUpstreamSnapshot()
-	upstreamKeys := make([]string, 0, len(upstreamSnapshot))
-	for upstream := range upstreamSnapshot {
-		upstreamKeys = append(upstreamKeys, upstream)
+	for _, m := range c.convert(readDnsScrape(dc)) {
+		ch <- m
 	}
-	sort.Strings(upstreamKeys)
-	for _, upstream := range upstreamKeys {
-		snapshot := upstreamSnapshot[upstream]
-		ch <- prometheus.MustNewConstMetric(c.forwarderInFlight, prometheus.GaugeValue, float64(snapshot.InFlight), upstream)
-		ch <- prometheus.MustNewConstMetric(c.upstreamQuery, prometheus.CounterValue, float64(snapshot.QueryTotal), upstream)
-		ch <- prometheus.MustNewConstMetric(c.upstreamErr, prometheus.CounterValue, float64(snapshot.ErrTotal), upstream)
-		ch <- prometheus.MustNewConstHistogram(
-			c.upstreamLatency,
-			snapshot.Latency.Count,
-			snapshot.Latency.Sum,
-			snapshot.Latency.Buckets,
-			upstream,
+}
+
+// activeDnsController reads again on nil: a reload publishes the handoff
+// pointer before it clears the old one.
+func activeDnsController(read func() *control.DnsController) *control.DnsController {
+	if dc := read(); dc != nil {
+		return dc
+	}
+	return read()
+}
+
+func readDnsScrape(dc *control.DnsController) dnsScrape {
+	return dnsScrape{
+		cacheEntries:     dc.DnsCacheSize(),
+		concurrencyInUse: dc.ConcurrencyInUse(),
+		forwarderCache:   dc.ForwarderCacheInfo(),
+		counters:         dc.DnsCountersSnapshot(),
+		latency:          dc.DnsResponseLatencySnapshot(),
+		upstreams:        dc.DnsUpstreamSnapshot(),
+	}
+}
+
+func (c *DnsCollector) convert(s dnsScrape) []prometheus.Metric {
+	gauge := func(d *prometheus.Desc, v int, labels ...string) prometheus.Metric {
+		return prometheus.MustNewConstMetric(d, prometheus.GaugeValue, float64(v), labels...)
+	}
+	counter := func(d *prometheus.Desc, v uint64, labels ...string) prometheus.Metric {
+		return prometheus.MustNewConstMetric(d, prometheus.CounterValue, float64(v), labels...)
+	}
+	histogram := func(d *prometheus.Desc, h control.DnsHistogramSnapshot, labels ...string) prometheus.Metric {
+		return prometheus.MustNewConstHistogram(d, h.Count, h.Sum, h.Buckets, labels...)
+	}
+	metrics := []prometheus.Metric{
+		gauge(c.cacheEntries, s.cacheEntries),
+		gauge(c.concurrencyInUse, s.concurrencyInUse),
+		gauge(c.forwarderCache, s.forwarderCache),
+		counter(c.queryTotal, s.counters.QueryTotal),
+		counter(c.cacheHitTotal, s.counters.CacheHitTotal),
+		counter(c.cacheLazyHitTotal, s.counters.CacheLazyHitTotal),
+		counter(c.rejectedTotal, s.counters.RejectedTotal),
+		counter(c.refusedTotal, s.counters.RefusedTotal),
+		histogram(c.responseLatency, s.latency),
+	}
+	for upstream, m := range s.upstreams {
+		upstream = labelValue(upstream)
+		metrics = append(metrics,
+			gauge(c.forwarderInFlight, int(m.InFlight), upstream),
+			counter(c.upstreamQuery, m.QueryTotal, upstream),
+			counter(c.upstreamErr, m.ErrTotal, upstream),
+			histogram(c.upstreamLatency, m.Latency, upstream),
 		)
 	}
+	return metrics
 }

@@ -183,14 +183,20 @@ type collection struct {
 	MovingAverage     time.Duration
 	LastProbe         DialerProbeObservationSnapshot
 	Alive             atomic.Bool
-	CheckTotal        atomic.Uint64
-	CheckFailureTotal atomic.Uint64
+	// checks is guarded by collectionFineMu. Generations share the counters.
+	checks *checkCounters
+}
+
+type checkCounters struct {
+	total   atomic.Uint64
+	failure atomic.Uint64
 }
 
 func newCollection() *collection {
 	c := &collection{
 		AliveDialerSetSet: make(AliveDialerSetSet),
 		Latencies10:       NewLatenciesN(10),
+		checks:            &checkCounters{},
 	}
 	c.Alive.Store(true)
 	return c
@@ -198,6 +204,59 @@ func newCollection() *collection {
 
 func (d *Dialer) mustGetCollection(typ *NetworkType) *collection {
 	return d.collections[typ.Index()]
+}
+
+// GetCollectionState returns the health state of one collection. The last
+// latency comes from the last probe, so it is absent after a failed probe.
+// Latencies10 keeps only the successful ones.
+func (d *Dialer) GetCollectionState(typ *NetworkType) (alive bool, lastLatency, avg10, movingAvg time.Duration, hasLastLatency bool) {
+	d.collectionFineMu.RLock()
+	col := d.mustGetCollection(typ)
+	alive = col.Alive.Load()
+	movingAvg = col.MovingAverage
+	lastProbe := col.LastProbe
+	d.collectionFineMu.RUnlock()
+	if lastProbe.HasLatency {
+		lastLatency, hasLastLatency = lastProbe.Latency, true
+	}
+	avg10, _ = col.Latencies10.AvgLatency()
+	return
+}
+
+// GetCollectionCounters returns the number of checks with a verdict and the
+// number of failed checks.
+func (d *Dialer) GetCollectionCounters(typ *NetworkType) (checkTotal, checkFailureTotal uint64) {
+	d.collectionFineMu.RLock()
+	checks := d.mustGetCollection(typ).checks
+	d.collectionFineMu.RUnlock()
+	// Read failures first, so that they are never more than the total.
+	checkFailureTotal = checks.failure.Load()
+	return checks.total.Load(), checkFailureTotal
+}
+
+// ShareCheckCounters makes d count on the counters of previous. Sharing, not
+// copying: a check that the old generation finishes late stays in the total, so
+// the exported counter cannot go down.
+func (d *Dialer) ShareCheckCounters(previous *Dialer) {
+	if d == nil || previous == nil || d == previous {
+		return
+	}
+	// Do not hold the locks of two dialers at the same time.
+	var shared [len(d.collections)]*checkCounters
+	previous.collectionFineMu.RLock()
+	for i, col := range previous.collections {
+		if col != nil {
+			shared[i] = col.checks
+		}
+	}
+	previous.collectionFineMu.RUnlock()
+	d.collectionFineMu.Lock()
+	defer d.collectionFineMu.Unlock()
+	for i, col := range d.collections {
+		if col != nil && shared[i] != nil {
+			col.checks = shared[i]
+		}
+	}
 }
 
 func (d *Dialer) MustGetAlive(typ *NetworkType) bool {
@@ -574,6 +633,26 @@ func (c *CheckDnsOptionRaw) Option() (opt *CheckDnsOption, err error) {
 type CheckOption struct {
 	networkType *NetworkType
 	CheckFunc   func(ctx context.Context, typ *NetworkType) (ok bool, err error)
+	// Advisory probes run on the same schedule as the health probes but never
+	// feed health state: their result is only logged on transition, and
+	// markAvailable/markUnavailable are never called for them.
+	//
+	// They exist for paths that have no selection-level probe of their own and
+	// cannot get one for free: a probe of such a path would have to share a
+	// collection with an existing probe, and two probes racing into one
+	// collection is not something this scheduler is built for (the TCP
+	// threshold is a single failure, so the loser of the race would decide the
+	// node's alive state at random each cycle, and a dead edge would fire
+	// NotifyHealthCheckResult and invalidate the sticky-IP cache). Giving the
+	// path its own health domain additionally needs a new slot in the kernel
+	// alive map, so until that exists the honest thing is to make the failure
+	// observable instead of silent.
+	Advisory bool
+
+	// advisorySeen/advisoryOK carry the last advisory verdict so a steady
+	// state is logged at debug level and only a transition is logged loudly.
+	advisorySeen atomic.Bool
+	advisoryOK   atomic.Bool
 }
 
 func (d *Dialer) ActivateCheck() {
@@ -667,24 +746,6 @@ func getActiveDialerCount() int {
 	return poolActiveCount
 }
 
-// hasUdpDnsConfig returns true if udp_check_dns is configured.
-func hasUdpDnsConfig(raw []string) bool {
-	return len(raw) > 0
-}
-
-// buildCheckOpts is the probe list for one dialer. tcp4 and tcp6 are always
-// included so a family without an applicable IP fails through ErrNoApplicableIP
-// instead of staying at its initial alive state. UDP DNS probes are included
-// only when useUdpDns is set; an unconfigured family is not probed and its
-// alive state is left untouched.
-func buildCheckOpts(useUdpDns bool, tcp4, tcp6, udp4, udp6 *CheckOption) []*CheckOption {
-	opts := []*CheckOption{tcp4, tcp6}
-	if useUdpDns {
-		opts = append(opts, udp4, udp6)
-	}
-	return opts
-}
-
 func (d *Dialer) aliveBackground() {
 	cycle := d.CheckInterval
 	if cycle <= 0 {
@@ -744,6 +805,10 @@ func (d *Dialer) aliveBackground() {
 			return d.HttpCheck(ctx, IdxTcp6, opt.Url, opt.Ip6, opt.Method, tcpSomark, mptcp)
 		},
 	}
+	tcpNetwork := netproxy.MagicNetwork{
+		Network: "tcp",
+		Mark:    d.CheckDnsOptionRaw.Somark,
+	}.Encode()
 	udpNetwork := netproxy.MagicNetwork{
 		Network: "udp",
 		Mark:    d.CheckDnsOptionRaw.Somark,
@@ -791,20 +856,54 @@ func (d *Dialer) aliveBackground() {
 		},
 		CheckFunc: makeDnsCheckFunc(func(o *CheckDnsOption) netip.Addr { return o.Ip6 }, &udpNetwork),
 	}
-	// tcp6 stays in the list even for an explicit IPv4-only tcp_check_url:
-	// CheckFunc returns ErrNoApplicableIP and check() marks that family not
-	// alive. UDP DNS probes are omitted only when udp_check_dns is unset.
-	useUdpDns := hasUdpDnsConfig(d.CheckDnsOptionRaw.Raw)
-	CheckOpts := buildCheckOpts(useUdpDns, tcp4CheckOpt, tcp6CheckOpt, udp4CheckDnsOpt, udp6CheckDnsOpt)
-
-	if d.Log.IsLevelEnabled(logrus.DebugLevel) {
-		d.Log.WithFields(logrus.Fields{
-			"dialer":   d.property.Name,
-			"tcp4":     true,
-			"tcp6":     true,
-			"udp4_dns": useUdpDns,
-			"udp6_dns": useUdpDns,
-		}).Debugln("Connectivity check probes configured")
+	var CheckOpts = []*CheckOption{tcp4CheckOpt, tcp6CheckOpt, udp4CheckDnsOpt, udp6CheckDnsOpt}
+	if d.CheckDnsTcp {
+		// TCP DNS legs. dns.upstream entries may carry the tcp scheme
+		// ("tcp://8.8.8.8:53", and tcp+udp's TCP fallback), and desc.go states
+		// that udp_check_dns "also be used to check TCP DNS connectivity of
+		// nodes" in that case -- but only the UDP legs were ever registered, so
+		// such an upstream could fail forever while every probe stayed green.
+		//
+		// What they test is udp_check_dns' host over TCP, not the configured
+		// dns.upstream: CheckDnsOption is parsed from udp_check_dns and the
+		// dialer never sees the upstream list. They therefore match a tcp://
+		// upstream exactly only when it names the same host, and they say
+		// nothing about a DoH upstream on another host or port.
+		//
+		// They are registered as advisory rather than as health probes. The
+		// comment above Index() argues TCP DNS and plain TCP should share one
+		// collection because both are just TCP. The transport half of that is
+		// right; the destination half is not, and that is the part that
+		// matters here: nodes that were passing their HTTP health probe still
+		// failed a DNS query to a particular resolver over the same transport,
+		// so a dead leg is evidence about one destination, not about TCP in
+		// general. One collection also assumes exactly one probe per cycle
+		// (see the single-failure TCP threshold in markUnavailableInternal),
+		// so a second probe writing into it would decide the node's alive
+		// state by finishing order and fire NotifyHealthCheckResult on its
+		// dead edge, invalidating the sticky-IP cache for the whole group.
+		// Promoting these legs to real health probes needs a TCP DNS health
+		// domain of their own, which in turn needs a slot in the kernel alive
+		// map.
+		tcp4CheckDnsOpt := &CheckOption{
+			networkType: &NetworkType{
+				L4Proto:   consts.L4ProtoStr_TCP,
+				IpVersion: consts.IpVersionStr_4,
+				IsDns:     true,
+			},
+			CheckFunc: makeDnsCheckFunc(func(o *CheckDnsOption) netip.Addr { return o.Ip4 }, &tcpNetwork),
+			Advisory:  true,
+		}
+		tcp6CheckDnsOpt := &CheckOption{
+			networkType: &NetworkType{
+				L4Proto:   consts.L4ProtoStr_TCP,
+				IpVersion: consts.IpVersionStr_6,
+				IsDns:     true,
+			},
+			CheckFunc: makeDnsCheckFunc(func(o *CheckDnsOption) netip.Addr { return o.Ip6 }, &tcpNetwork),
+			Advisory:  true,
+		}
+		CheckOpts = append(CheckOpts, tcp4CheckDnsOpt, tcp6CheckDnsOpt)
 	}
 
 	var unusedOnce bool
@@ -932,9 +1031,7 @@ func (d *Dialer) aliveBackground() {
 			// WITHOUT any successes in this cycle. This allows partially-working dual-stack
 			// nodes (e.g. V4 OK, V6 broken) to eventually wash white their penalty.
 			d.NotifyPeriodicCheckResult(consts.L4ProtoStr_TCP, cycleRes.tcpSuccess, cycleRes.tcpFailure && !cycleRes.tcpSuccess)
-			if useUdpDns {
-				d.NotifyPeriodicCheckResultForType(udp4CheckDnsOpt.networkType, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
-			}
+			d.NotifyPeriodicCheckResultForType(udp4CheckDnsOpt.networkType, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
 		}
 
 		// Targeted checks don't disturb the periodic timer — only full checks do.
@@ -983,6 +1080,14 @@ func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opt
 	for _, opt := range opts {
 		// No need to test if there is no dialer selection policy using its latency.
 		if !d.hasAliveDialerSets(opt.networkType) {
+			continue
+		}
+		// Advisory probes cannot influence selection, so they have no part in
+		// resuscitation. Emergency probes match on L4Proto only, so without
+		// this guard a recovering node submits four TCP-family probes instead
+		// of two, each queued behind the 0-2s stagger that exists to prevent
+		// exactly that thundering herd.
+		if isResuscitation && opt.Advisory {
 			continue
 		}
 
@@ -1116,29 +1221,6 @@ func (d *Dialer) NotifyCheckTcp() {
 
 func (d *Dialer) MustGetLatencies10(typ *NetworkType) *LatenciesN {
 	return d.mustGetCollection(typ).Latencies10
-}
-
-func (d *Dialer) GetCollectionState(typ *NetworkType) (alive bool, lastLatency, avg10, movingAvg time.Duration, hasLastLatency bool) {
-	d.collectionFineMu.Lock()
-	col := d.mustGetCollection(typ)
-	alive = col.Alive.Load()
-	movingAvg = col.MovingAverage
-	lastProbe := col.LastProbe
-	d.collectionFineMu.Unlock()
-	// Use LastProbe.Latency rather than Latencies10.LastLatency() so that
-	// timeout-penalty values (10 s injected on failure) are never surfaced
-	// as a real "last latency" reading.
-	if lastProbe.HasLatency {
-		lastLatency = lastProbe.Latency
-		hasLastLatency = true
-	}
-	avg10, _ = col.Latencies10.AvgLatency()
-	return
-}
-
-func (d *Dialer) GetCollectionCounters(typ *NetworkType) (checkTotal, checkFailureTotal uint64) {
-	col := d.mustGetCollection(typ)
-	return col.CheckTotal.Load(), col.CheckFailureTotal.Load()
 }
 
 // RegisterAliveDialerSet is thread-safe.
@@ -1435,13 +1517,15 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 		}
 		// Retry on actual error.
 	}
+	if opts.Advisory {
+		d.logAdvisoryProbeResult(opts, ok, err, bestLatency)
+		return ok, err
+	}
 	switch {
 	case ok && err == nil:
 		d.collectionFineMu.Lock()
 		collection := d.mustGetCollection(opts.networkType)
-		// CheckTotal counts only checks that produced a verdict; skips,
-		// teardown and probe-infrastructure failures carry no health evidence.
-		collection.CheckTotal.Add(1)
+		collection.checks.total.Add(1)
 		collection.LastProbe = DialerProbeObservationSnapshot{
 			CheckedAt:  checkedAt,
 			Alive:      true,
@@ -1485,8 +1569,8 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 			Alive:     false,
 			Message:   err.Error(),
 		}
-		collection.CheckTotal.Add(1)
-		collection.CheckFailureTotal.Add(1)
+		collection.checks.total.Add(1)
+		collection.checks.failure.Add(1)
 		d.collectionFineMu.Unlock()
 
 		// Failure: mark unavailable only if there's an actual error. Teardown
@@ -1522,6 +1606,39 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 	}
 	// Skip update when (ok=false, err=nil): preserve existing alive state.
 	return ok, err
+}
+
+// logAdvisoryProbeResult reports an advisory probe outcome without touching any
+// health state. Skips (no applicable IP, probe-infrastructure failure) and the
+// plain "no result" case carry no evidence about the path and stay at debug
+// level; only a change of verdict is logged loudly, so a path that stays broken
+// costs one warning rather than one per cycle.
+func (d *Dialer) logAdvisoryProbeResult(opt *CheckOption, ok bool, err error, latency time.Duration) {
+	fields := logrus.Fields{
+		"network": opt.networkType.String(),
+		"node":    d.property.Name,
+	}
+	if ok {
+		fields["last"] = latency.Truncate(time.Millisecond).String()
+	} else if err != nil {
+		fields["err"] = err.Error()
+	}
+	if !ok && (err == nil || stderrors.Is(err, ErrNoApplicableIP) || stderrors.Is(err, errCheckOptionUnavailable)) {
+		d.Log.WithFields(fields).Debugln("Advisory probe skipped")
+		return
+	}
+	first := !opt.advisorySeen.Swap(true)
+	wasOK := opt.advisoryOK.Swap(ok)
+	switch {
+	case ok && (first || wasOK):
+		d.Log.WithFields(fields).Debugln("Advisory probe")
+	case ok:
+		d.Log.WithFields(fields).Info("Advisory probe recovered")
+	case wasOK || first:
+		d.Log.WithFields(fields).Warn("Advisory probe failing; node health state is not affected")
+	default:
+		d.Log.WithFields(fields).Debugln("Advisory probe still failing")
+	}
 }
 
 func (d *Dialer) HttpCheck(ctx context.Context, networkIdx int, u *netutils.URL, ip netip.Addr, method string, soMark uint32, mptcp bool) (ok bool, err error) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func storeFreshDNSCache(t *testing.T, c *DnsController, cacheKey, qname string, 
 	c.storeDnsCache(cacheKey, cache)
 }
 
-func TestDNSCacheDeliveryCountsOneHit(t *testing.T) {
+func TestDNSFreshCacheReplyCountsOneHit(t *testing.T) {
 	c := newMetricsTestController(t)
 	const qname = "hit.example.com."
 	key := c.cacheKey(qname, dnsmessage.TypeA)
@@ -66,18 +67,13 @@ func TestDNSCacheDeliveryCountsOneHit(t *testing.T) {
 
 	msg := new(dnsmessage.Msg)
 	msg.SetQuestion(qname, dnsmessage.TypeA)
-	delivery := &dnsCacheDelivery{}
-	handled, err := c.serveFromRespCacheWithRefresh_(msg, nil, &noopDNSResponseWriter{}, key, 0, nil, delivery)
+	handled, err := c.serveFromRespCacheWithRefresh_(msg, nil, &noopDNSResponseWriter{}, key, 0, nil)
 	if err != nil || !handled {
 		t.Fatalf("serve cache: handled=%v err=%v", handled, err)
 	}
-	c.noteDNSCacheServed(delivery, true)
 	counters := c.DnsCountersSnapshot()
-	if counters.CacheHitTotal != 1 {
-		t.Fatalf("cache hits = %d, want 1", counters.CacheHitTotal)
-	}
-	if counters.CacheLazyHitTotal != 0 {
-		t.Fatalf("lazy hits = %d, want 0 after a second note on the same request", counters.CacheLazyHitTotal)
+	if counters.CacheHitTotal != 1 || counters.CacheLazyHitTotal != 0 {
+		t.Fatalf("hits=%d lazy=%d, want 1 and 0", counters.CacheHitTotal, counters.CacheLazyHitTotal)
 	}
 }
 
@@ -93,7 +89,7 @@ func TestDNSSuppressedNonPreferredCacheReplyIsNotAHit(t *testing.T) {
 
 	msg := new(dnsmessage.Msg)
 	msg.SetQuestion(qname, dnsmessage.TypeA)
-	handled, err := c.serveFromRespCacheWithRefresh_(msg, nil, &noopDNSResponseWriter{}, aKey, 0, nil, &dnsCacheDelivery{})
+	handled, err := c.serveFromRespCacheWithRefresh_(msg, nil, &noopDNSResponseWriter{}, aKey, 0, nil)
 	if err != nil || !handled {
 		t.Fatalf("suppressed cache reply: handled=%v err=%v", handled, err)
 	}
@@ -135,7 +131,7 @@ func TestDNSStaleServedRefreshCountsLazyHit(t *testing.T) {
 	msg := new(dnsmessage.Msg)
 	msg.SetQuestion(qname, dnsmessage.TypeA)
 	upstream := &dns.Upstream{Scheme: "udp", Hostname: "1.1.1.1", Port: 53}
-	handled, err := c.serveFromRespCacheWithRefresh_(msg, &udpRequest{}, &noopDNSResponseWriter{}, key, 0, upstream, &dnsCacheDelivery{})
+	handled, err := c.serveFromRespCacheWithRefresh_(msg, &udpRequest{}, &noopDNSResponseWriter{}, key, 0, upstream)
 	if err != nil || !handled {
 		t.Fatalf("stale cache reply: handled=%v err=%v", handled, err)
 	}
@@ -160,7 +156,7 @@ func TestPostSingleflightPackedWriteIsNotAHitUnlessLeaderUsedCache(t *testing.T)
 	handled, err := c.deliverSingleflightPackedCache(freshQuery(), nil, &noopDNSResponseWriter{}, key, dnsSingleflightResult{
 		fromCache: false,
 		lazy:      true,
-	}, &dnsCacheDelivery{})
+	})
 	if err != nil || !handled {
 		t.Fatalf("packed write after upstream store: handled=%v err=%v", handled, err)
 	}
@@ -172,7 +168,7 @@ func TestPostSingleflightPackedWriteIsNotAHitUnlessLeaderUsedCache(t *testing.T)
 	handled, err = c.deliverSingleflightPackedCache(freshQuery(), nil, &noopDNSResponseWriter{}, key, dnsSingleflightResult{
 		fromCache: true,
 		lazy:      true,
-	}, &dnsCacheDelivery{})
+	})
 	if err != nil || !handled {
 		t.Fatalf("packed write of a leader cache short-circuit: handled=%v err=%v", handled, err)
 	}
@@ -200,5 +196,159 @@ func TestDNSUpstreamQuestionMismatchCountsAsError(t *testing.T) {
 	}
 	if snapshot.Latency.Count != 1 {
 		t.Fatalf("upstream latency count = %d, want 1", snapshot.Latency.Count)
+	}
+}
+
+// runOnWorkContext calls run when the controller derives the work context of the
+// singleflight leader: after the outer cache miss, before the leader lookup.
+type runOnWorkContext struct {
+	context.Context
+	run func()
+}
+
+func (c runOnWorkContext) Done() <-chan struct{} {
+	c.run()
+	return c.Context.Done()
+}
+
+// beforeSingleflightLeader runs run once between the two cache lookups.
+func beforeSingleflightLeader(c *DnsController, run func()) {
+	var once sync.Once
+	setTestDnsControllerRuntime(c, func(rt *dnsControllerRuntimeState) {
+		rt.lifecycleCtx = runOnWorkContext{context.Background(), func() { once.Do(run) }}
+	})
+}
+
+type recordingDNSResponseWriter struct {
+	noopDNSResponseWriter
+	written []*dnsmessage.Msg
+}
+
+func (w *recordingDNSResponseWriter) WriteMsg(msg *dnsmessage.Msg) error {
+	w.written = append(w.written, msg)
+	return nil
+}
+
+func (w *recordingDNSResponseWriter) Write(b []byte) (int, error) {
+	msg := new(dnsmessage.Msg)
+	if err := msg.Unpack(b); err != nil {
+		return 0, err
+	}
+	w.written = append(w.written, msg)
+	return len(b), nil
+}
+
+// routedCacheKey is the response cache key that the handler uses for an A query.
+func routedCacheKey(t *testing.T, c *DnsController, req *udpRequest, qname string) string {
+	t.Helper()
+	index, upstream, err := c.runtime().routing.RequestSelect(context.Background(), qname, dnsmessage.TypeA)
+	if err != nil {
+		t.Fatalf("RequestSelect: %v", err)
+	}
+	return c.responseCacheKey(c.cacheKey(qname, dnsmessage.TypeA), req, index, upstream)
+}
+
+func storeRefreshingStaleDNSCache(t *testing.T, c *DnsController, key, qname string) {
+	t.Helper()
+	storeFreshDNSCache(t, c, key, qname, dnsmessage.TypeA)
+	value, _ := c.dnsCache.Load(key)
+	cache := value.(*DnsCache)
+	cache.Deadline = time.Now().Add(-30 * time.Second)
+	cache.deadlineNano.Store(cache.Deadline.UnixNano())
+	cache.refreshing.Store(true)
+}
+
+func TestDNSStaleReplyDuringRunningRefreshIsALazyHit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		singleflight bool
+	}{{"direct", false}, {"singleflight", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCorpusControllerWithDefaultChooser(t, truncatedTestConfig())
+			refreshStarted := make(chan struct{}, 1)
+			setTestDnsControllerRuntime(c, func(rt *dnsControllerRuntimeState) {
+				rt.optimisticCacheEnabled = true
+				rt.optimisticCacheTtl = 120
+			})
+			setScopedBestDialerChooser(c, func(context.Context, DnsRequestSnapshot, *dns.Upstream) (*dialArgument, error) {
+				refreshStarted <- struct{}{}
+				return nil, errors.New("no dialer")
+			})
+			const qname = "refreshing.example.com."
+			req := defaultUdpRequest()
+			key := routedCacheKey(t, c, req, qname)
+			if tc.singleflight {
+				beforeSingleflightLeader(c, func() { storeRefreshingStaleDNSCache(t, c, key, qname) })
+			} else {
+				storeRefreshingStaleDNSCache(t, c, key, qname)
+			}
+
+			writer := &recordingDNSResponseWriter{}
+			if err := c.HandleWithResponseWriter_(context.Background(), corpusDnsQuery(0x1301, qname, dnsmessage.TypeA), req, writer); err != nil {
+				t.Fatalf("HandleWithResponseWriter_: %v", err)
+			}
+
+			if len(writer.written) != 1 || len(writer.written[0].Answer) != 1 {
+				t.Fatalf("replies = %v, want one stale answer", writer.written)
+			}
+			counters := c.DnsCountersSnapshot()
+			if counters.CacheHitTotal != 1 || counters.CacheLazyHitTotal != 1 {
+				t.Fatalf("hits=%d lazy=%d, want 1 and 1", counters.CacheHitTotal, counters.CacheLazyHitTotal)
+			}
+			select {
+			case <-refreshStarted:
+				t.Fatal("a second refresh started")
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestDNSSuppressedNonPreferredSingleflightReplyIsNotAHit(t *testing.T) {
+	c := newCorpusControllerWithDefaultChooser(t, truncatedTestConfig())
+	setTestDnsControllerRuntime(c, func(rt *dnsControllerRuntimeState) {
+		rt.qtypePrefer = dnsmessage.TypeAAAA
+	})
+	const qname = "suppress-shared.example.com."
+	req := defaultUdpRequest()
+	key := routedCacheKey(t, c, req, qname)
+	beforeSingleflightLeader(c, func() {
+		storeFreshDNSCache(t, c, c.cacheKey(qname, dnsmessage.TypeAAAA), qname, dnsmessage.TypeAAAA)
+		storeFreshDNSCache(t, c, key, qname, dnsmessage.TypeA)
+	})
+
+	writer := &recordingDNSResponseWriter{}
+	if err := c.HandleWithResponseWriter_(context.Background(), corpusDnsQuery(0x1302, qname, dnsmessage.TypeA), req, writer); err != nil {
+		t.Fatalf("HandleWithResponseWriter_: %v", err)
+	}
+
+	if len(writer.written) != 1 || len(writer.written[0].Answer) != 0 {
+		t.Fatalf("replies = %v, want one empty reply", writer.written)
+	}
+	counters := c.DnsCountersSnapshot()
+	if counters.CacheHitTotal != 0 || counters.CacheLazyHitTotal != 0 {
+		t.Fatalf("hits=%d lazy=%d, want 0 and 0", counters.CacheHitTotal, counters.CacheLazyHitTotal)
+	}
+}
+
+func TestDNSLogRecordsSingleflightCacheResultAsCached(t *testing.T) {
+	ConfigureDnsLog(true)
+	c := newCorpusControllerWithDefaultChooser(t, truncatedTestConfig())
+	const qname = "logged.example.com."
+	req := defaultUdpRequest()
+	key := routedCacheKey(t, c, req, qname)
+	beforeSingleflightLeader(c, func() { storeFreshDNSCache(t, c, key, qname, dnsmessage.TypeA) })
+
+	if err := c.HandleWithResponseWriter_(context.Background(), corpusDnsQuery(0x1303, qname, dnsmessage.TypeA), req, &noopDNSResponseWriter{}); err != nil {
+		t.Fatalf("HandleWithResponseWriter_: %v", err)
+	}
+
+	records := c.DnsLogRecords()
+	if len(records) != 1 || !records[0].Cached {
+		t.Fatalf("DNS log = %+v, want one cached record", records)
+	}
+	counters := c.DnsCountersSnapshot()
+	if counters.CacheHitTotal != 1 || counters.CacheLazyHitTotal != 0 {
+		t.Fatalf("hits=%d lazy=%d, want 1 and 0", counters.CacheHitTotal, counters.CacheLazyHitTotal)
 	}
 }

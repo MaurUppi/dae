@@ -1,11 +1,12 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ * Copyright (c) 2022-2026, daeuniverse Organization <dae@v2raya.org>
  */
 
 package metrics
 
 import (
+	"github.com/daeuniverse/dae/control"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -56,17 +57,21 @@ func (c *RuntimeCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *RuntimeCollector) Collect(ch chan<- prometheus.Metric) {
-	if c.state == nil {
-		return
-	}
 	cp := c.state.GetControlPlane()
 	if cp == nil {
 		return
 	}
+	// Zero selects 30 minutes of history, which the collector drops.
+	for _, m := range c.convert(cp.SnapshotRuntimeStats(1, 1)) {
+		ch <- m
+	}
+}
 
-	snapshot := cp.SnapshotRuntimeStats(0, 0)
-	ch <- prometheus.MustNewConstMetric(c.uploadBytesTotal, prometheus.CounterValue, float64(snapshot.UploadTotal))
-	ch <- prometheus.MustNewConstMetric(c.downloadBytesTotal, prometheus.CounterValue, float64(snapshot.DownloadTotal))
-	ch <- prometheus.MustNewConstMetric(c.uploadRateBytesPerSecond, prometheus.GaugeValue, float64(snapshot.UploadRate))
-	ch <- prometheus.MustNewConstMetric(c.downloadRateBytesPerSecond, prometheus.GaugeValue, float64(snapshot.DownloadRate))
+func (c *RuntimeCollector) convert(s control.RuntimeStatsSnapshot) []prometheus.Metric {
+	return []prometheus.Metric{
+		prometheus.MustNewConstMetric(c.uploadBytesTotal, prometheus.CounterValue, float64(s.UploadTotal)),
+		prometheus.MustNewConstMetric(c.downloadBytesTotal, prometheus.CounterValue, float64(s.DownloadTotal)),
+		prometheus.MustNewConstMetric(c.uploadRateBytesPerSecond, prometheus.GaugeValue, float64(s.UploadRate)),
+		prometheus.MustNewConstMetric(c.downloadRateBytesPerSecond, prometheus.GaugeValue, float64(s.DownloadRate)),
+	}
 }
